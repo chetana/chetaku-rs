@@ -271,8 +271,14 @@ async fn translate(
         .as_str()
         .unwrap_or("")
         .trim();
-    // Garder seulement la première ligne (pas d'explication)
-    let translation = raw.lines().next().unwrap_or("").trim().to_string();
+    // Extraire seulement la partie khmère (caractères U+1780-U+17FF + espaces)
+    let translation = raw
+        .chars()
+        .filter(|c| (*c >= '\u{1780}' && *c <= '\u{17FF}') || *c == ' ' || *c == '\u{17D4}' || *c == '\u{17D5}')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     Ok(Json(TranslateOut { translation }))
 }
