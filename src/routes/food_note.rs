@@ -232,10 +232,21 @@ async fn translate(
     }
     let api_key = std::env::var("OPENCODE_API_KEY").map_err(|_| AppError::Unavailable)?;
     let target_lang = if body.to == "km" { "khmer" } else { "français" };
-    let prompt = format!(
-        "Traduis ce texte en {} : {}. Réponds uniquement avec la traduction, sans explication.",
-        target_lang, body.text
-    );
+    let prompt = if body.to == "km" {
+        format!(
+            "Traduis ce terme alimentaire en khmer. Règles : garde les noms propres et les marques tels quels. \
+            Les termes alimentaires courants en khmer utilisent souvent des emprunts français ou anglais \
+            (ex: café = កាហ្វេ, beurre = ប័រ, pomme = ប៉ុម, carotte = ការ៉ុត). \
+            Ne traduis pas littéralement si un emprunt existe. Réponds uniquement avec la traduction, sans explication. \
+            Texte : {}",
+            body.text
+        )
+    } else {
+        format!(
+            "Traduis ce texte en français : {}. Réponds uniquement avec la traduction, sans explication.",
+            body.text
+        )
+    };
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
