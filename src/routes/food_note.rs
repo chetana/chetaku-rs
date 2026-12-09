@@ -1,0 +1,212 @@
+//! food-note : sous-routeur `/food-note`, protégé par un JWT Logto de l'audience dédiée + liste blanche de `sub`.
+
+use axum::{
+    extract::{Path, State},
+    http::{header, HeaderValue, Method},
+    middleware::{from_fn_with_state, Next},
+    response::Response,
+    routing::{delete, get, patch, post},
+    Extension, Json, Router,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, PgPool};
+use std::sync::Arc;
+use tower_http::cors::{AllowHeaders, CorsLayer};
+
+use crate::auth::{self, Allowed, Authenticator, Claims};
+use crate::error::AppError;
+
+#[derive(Clone)]
+struct FoodNoteAuth {
+    authenticator: Option<Arc<Authenticator>>,
+    allowed: Arc<Allowed>,
+}
+
+pub fn router() -> Router<PgPool> {
+    let cors = CorsLayer::new()
+        .allow_origin([
+            HeaderValue::from_static("https://food-note.chetana.fr"),
+            HeaderValue::from_static("http://localhost:5173"),
+        ])
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE])
+        .allow_headers(AllowHeaders::list([header::AUTHORIZATION, header::CONTENT_TYPE]));
+    Router::new()
+        .route("/food-note/me", get(me))
+        .route("/food-note/items", get(list_items).post(create_item))
+        .route("/food-note/items/{id}", patch(update_item).delete(delete_item))
+        .layer(axum::middleware::from_fn_with_state(
+            FoodNoteAuth {
+                authenticator: auth::authenticator_food_note(),
+                allowed: auth::allowed_food_note(),
+            },
+            guard,
+        ))
+        .layer(cors)
+}
+
+async fn guard(State(a): State<FoodNoteAuth>, mut req: axum::extract::Request, next: Next) -> Result<Response, AppError> {
+    let token = auth::bearer(req.headers()).ok_or(AppError::Unauthorized)?;
+    let authenticator = a.authenticator.as_ref().ok_or(AppError::Unauthorized)?;
+    let claims = authenticator.validate(token).await.map_err(|e| {
+        tracing::debug!("food-note: jeton refusé: {e}");
+        AppError::Unauthorized
+    })?;
+    if !a.allowed.permits(&claims) {
+        tracing::warn!("food-note: sub hors liste blanche: {}", claims.sub);
+        return Err(AppError::Forbidden);
+    }
+    req.extensions_mut().insert(claims);
+    Ok(next.run(req).await)
+}
+
+async fn me(Extension(claims): Extension<Claims>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "sub": claims.sub }))
+}
+
+// ── Modèle ──────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+struct ItemRow {
+    id: i64,
+    name: String,
+    quantity: Option<String>,
+    status: String,
+    created_by: String,
+    created_at: DateTime<Utc>,
+    purchased_at: Option<DateTime<Utc>>,
+    purchased_by: Option<String>,
+    archived_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+struct ItemOut {
+    id: i64,
+    name: String,
+    quantity: Option<String>,
+    status: String,
+    created_by: String,
+    created_at: DateTime<Utc>,
+    purchased_at: Option<DateTime<Utc>>,
+    purchased_by: Option<String>,
+    archived_at: Option<DateTime<Utc>>,
+}
+
+impl From<ItemRow> for ItemOut {
+    fn from(r: ItemRow) -> Self {
+        ItemOut {
+            id: r.id,
+            name: r.name,
+            quantity: r.quantity,
+            status: r.status,
+            created_by: r.created_by,
+            created_at: r.created_at,
+            purchased_at: r.purchased_at,
+            purchased_by: r.purchased_by,
+            archived_at: r.archived_at,
+        }
+    }
+}
+
+// ── Requêtes ────────────────────────────────────────────────────────────────
+
+async fn list_items(State(pool): State<PgPool>) -> Result<Json<Vec<ItemOut>>, AppError> {
+    let rows: Vec<ItemRow> = sqlx::query_as(
+        "SELECT id, name, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item ORDER BY created_at DESC"
+    )
+    .fetch_all(&pool)
+    .await?;
+    Ok(Json(rows.into_iter().map(ItemOut::from).collect()))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateBody {
+    name: String,
+    quantity: Option<String>,
+}
+
+async fn create_item(
+    State(pool): State<PgPool>,
+    Extension(claims): Extension<Claims>,
+    axum::Json(body): axum::Json<CreateBody>,
+) -> Result<(axum::http::StatusCode, Json<ItemOut>), AppError> {
+    let row: ItemRow = sqlx::query_as(
+        "INSERT INTO food_note.item (name, quantity, status, created_by) VALUES ($1, $2, 'todo', $3) RETURNING id, name, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at"
+    )
+    .bind(&body.name)
+    .bind(&body.quantity)
+    .bind(&claims.sub)
+    .fetch_one(&pool)
+    .await?;
+    Ok((axum::http::StatusCode::CREATED, Json(ItemOut::from(row))))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateBody {
+    status: Option<String>,
+}
+
+async fn update_item(
+    State(pool): State<PgPool>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<i64>,
+    axum::Json(body): axum::Json<UpdateBody>,
+) -> Result<Json<ItemOut>, AppError> {
+    let mut tx = pool.begin().await?;
+    let current: (String,) = sqlx::query_as("SELECT status FROM food_note.item WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let new_status = body.status.unwrap_or(current.0);
+    if !["todo", "done", "archived"].contains(&new_status.as_str()) {
+        return Err(AppError::Validation(format!("status invalide (attendu: todo, done, archived)")));
+    }
+    let (purchased_at, purchased_by, archived_at) = match new_status.as_str() {
+        "done" => (Some(chrono::Utc::now()), Some(claims.sub.clone()), None),
+        "archived" => {
+            // Garder purchased_at/purchased_by existants, seulement archived_at change
+            let (pa, pb): (Option<chrono::DateTime<chrono::Utc>>, Option<String>) = sqlx::query_as(
+                "SELECT purchased_at, purchased_by FROM food_note.item WHERE id = $1"
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            (pa, pb, Some(chrono::Utc::now()))
+        }
+        _ => (None, None, None),
+    };
+    sqlx::query(
+        "UPDATE food_note.item SET status = $2, purchased_at = $3, purchased_by = $4, archived_at = $5 WHERE id = $1"
+    )
+    .bind(id)
+    .bind(&new_status)
+    .bind(purchased_at)
+    .bind(&purchased_by)
+    .bind(archived_at)
+    .execute(&mut *tx)
+    .await?;
+    let row: ItemRow = sqlx::query_as(
+        "SELECT id, name, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item WHERE id = $1"
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(ItemOut::from(row)))
+}
+
+async fn delete_item(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> Result<axum::http::StatusCode, AppError> {
+    let found = sqlx::query("DELETE FROM food_note.item WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await?
+        .rows_affected();
+    if found == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
