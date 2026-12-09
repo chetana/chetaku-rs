@@ -17,8 +17,6 @@ use tower_http::cors::{AllowHeaders, CorsLayer};
 use crate::auth::{self, Allowed, Authenticator, Claims};
 use crate::error::AppError;
 
-const MAX_BODY: usize = 16 * 1024;
-
 #[derive(Clone)]
 struct FoodNoteAuth {
     authenticator: Option<Arc<Authenticator>>,
@@ -112,7 +110,7 @@ impl From<ItemRow> for ItemOut {
 
 // ── Requêtes ────────────────────────────────────────────────────────────────
 
-async fn list_items(State(pool): State<PgPool>, Extension(claims): Extension<Claims>) -> Result<Json<Vec<ItemOut>>, AppError> {
+async fn list_items(State(pool): State<PgPool>) -> Result<Json<Vec<ItemOut>>, AppError> {
     let rows: Vec<ItemRow> = sqlx::query_as(
         "SELECT id, name, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item ORDER BY created_at DESC"
     )
@@ -161,9 +159,21 @@ async fn update_item(
         .await?
         .ok_or(AppError::NotFound)?;
     let new_status = body.status.unwrap_or(current.0);
+    if !["todo", "done", "archived"].contains(&new_status.as_str()) {
+        return Err(AppError::Validation(format!("status invalide (attendu: todo, done, archived)")));
+    }
     let (purchased_at, purchased_by, archived_at) = match new_status.as_str() {
         "done" => (Some(chrono::Utc::now()), Some(claims.sub.clone()), None),
-        "archived" => (None, None, Some(chrono::Utc::now())),
+        "archived" => {
+            // Garder purchased_at/purchased_by existants, seulement archived_at change
+            let (pa, pb): (Option<chrono::DateTime<chrono::Utc>>, Option<String>) = sqlx::query_as(
+                "SELECT purchased_at, purchased_by FROM food_note.item WHERE id = $1"
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            (pa, pb, Some(chrono::Utc::now()))
+        }
         _ => (None, None, None),
     };
     sqlx::query(
