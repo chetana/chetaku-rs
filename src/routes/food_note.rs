@@ -232,10 +232,20 @@ async fn translate(
     }
     let api_key = std::env::var("OPENCODE_API_KEY").map_err(|_| AppError::Unavailable)?;
     let target_lang = if body.to == "km" { "khmer" } else { "français" };
-    let prompt = format!(
-        "Traduis ce texte en {} : {}. Réponds uniquement avec la traduction, sans explication.",
-        target_lang, body.text
-    );
+    let prompt = if body.to == "km" {
+        format!(
+            "Traduis ce terme alimentaire en khmer. Réponds UNIQUEMENT avec la traduction khmère, rien d'autre, pas d'explication. \
+            Les termes alimentaires courants en khmer utilisent souvent des emprunts français ou anglais \
+            (ex: café = កាហ្វេ, beurre = ប័រ, pomme = ប៉ុម, carotte = ការ៉ុត, citron = ក្រូច). \
+            Ne traduis pas littéralement si un emprunt existe. Texte : {}",
+            body.text
+        )
+    } else {
+        format!(
+            "Traduis ce texte en français. Réponds UNIQUEMENT avec la traduction, rien d'autre. Texte : {}",
+            body.text
+        )
+    };
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -257,11 +267,18 @@ async fn translate(
         .map_err(|e| AppError::ExternalApi(e.to_string()))?;
 
     let json: serde_json::Value = resp.json().await.map_err(|e| AppError::ExternalApi(e.to_string()))?;
-    let translation = json["choices"][0]["message"]["content"]
+    let raw = json["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("")
-        .trim()
-        .to_string();
+        .trim();
+    // Extraire seulement la partie khmère (caractères U+1780-U+17FF + espaces)
+    let translation = raw
+        .chars()
+        .filter(|c| (*c >= '\u{1780}' && *c <= '\u{17FF}') || *c == ' ' || *c == '\u{17D4}' || *c == '\u{17D5}')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     Ok(Json(TranslateOut { translation }))
 }
