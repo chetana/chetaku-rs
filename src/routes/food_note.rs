@@ -234,16 +234,15 @@ async fn translate(
     let target_lang = if body.to == "km" { "khmer" } else { "français" };
     let prompt = if body.to == "km" {
         format!(
-            "Traduis ce terme alimentaire en khmer. Règles : garde les noms propres et les marques tels quels. \
+            "Traduis ce terme alimentaire en khmer. Réponds UNIQUEMENT avec la traduction khmère, rien d'autre, pas d'explication. \
             Les termes alimentaires courants en khmer utilisent souvent des emprunts français ou anglais \
-            (ex: café = កាហ្វេ, beurre = ប័រ, pomme = ប៉ុម, carotte = ការ៉ុត). \
-            Ne traduis pas littéralement si un emprunt existe. Réponds uniquement avec la traduction, sans explication. \
-            Texte : {}",
+            (ex: café = កាហ្វេ, beurre = ប័រ, pomme = ប៉ុម, carotte = ការ៉ុត, citron = ក្រូច). \
+            Ne traduis pas littéralement si un emprunt existe. Texte : {}",
             body.text
         )
     } else {
         format!(
-            "Traduis ce texte en français : {}. Réponds uniquement avec la traduction, sans explication.",
+            "Traduis ce texte en français. Réponds UNIQUEMENT avec la traduction, rien d'autre. Texte : {}",
             body.text
         )
     };
@@ -268,11 +267,12 @@ async fn translate(
         .map_err(|e| AppError::ExternalApi(e.to_string()))?;
 
     let json: serde_json::Value = resp.json().await.map_err(|e| AppError::ExternalApi(e.to_string()))?;
-    let translation = json["choices"][0]["message"]["content"]
+    let raw = json["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("")
-        .trim()
-        .to_string();
+        .trim();
+    // Garder seulement la première ligne (pas d'explication)
+    let translation = raw.lines().next().unwrap_or("").trim().to_string();
 
     Ok(Json(TranslateOut { translation }))
 }
