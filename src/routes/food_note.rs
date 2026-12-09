@@ -203,7 +203,7 @@ async fn update_item(
     .execute(&mut *tx)
     .await?;
     let row: ItemRow = sqlx::query_as(
-        "SELECT id, name, name_km, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item WHERE id = $1"
+        "SELECT id, name, name_km, name_fr, source_lang, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item WHERE id = $1"
     )
     .bind(id)
     .fetch_one(&mut *tx)
@@ -230,7 +230,7 @@ async fn translate(
     if body.text.chars().count() > 200 {
         return Err(AppError::Validation("texte trop long (max 200 caractères)".into()));
     }
-    let api_key = std::env::var("OPENCODE_API_KEY").map_err(|_| AppError::Internal("OPENCODE_API_KEY not set".into()))?;
+    let api_key = std::env::var("OPENCODE_API_KEY").map_err(|_| AppError::Unavailable)?;
     let target_lang = if body.to == "km" { "khmer" } else { "français" };
     let prompt = format!(
         "Traduis ce texte en {} : {}. Réponds uniquement avec la traduction, sans explication.",
@@ -248,7 +248,7 @@ async fn translate(
         .header("User-Agent", "chetaku-rs/1.0")
         .header("x-opencode-session", "food-note-translate")
         .json(&serde_json::json!({
-            "model": "glm-4.7",
+            "model": "glm-5.3-flash",
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": 200
         }))
