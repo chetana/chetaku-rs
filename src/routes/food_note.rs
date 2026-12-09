@@ -35,6 +35,7 @@ pub fn router() -> Router<PgPool> {
         .route("/food-note/me", get(me))
         .route("/food-note/items", get(list_items).post(create_item))
         .route("/food-note/items/{id}", patch(update_item).delete(delete_item))
+        .route("/food-note/translate", post(translate))
         .layer(axum::middleware::from_fn_with_state(
             FoodNoteAuth {
                 authenticator: auth::authenticator_food_note(),
@@ -70,6 +71,9 @@ async fn me(Extension(claims): Extension<Claims>) -> Json<serde_json::Value> {
 struct ItemRow {
     id: i64,
     name: String,
+    name_km: Option<String>,
+    name_fr: Option<String>,
+    source_lang: Option<String>,
     quantity: Option<String>,
     status: String,
     created_by: String,
@@ -83,6 +87,9 @@ struct ItemRow {
 struct ItemOut {
     id: i64,
     name: String,
+    name_km: Option<String>,
+    name_fr: Option<String>,
+    source_lang: Option<String>,
     quantity: Option<String>,
     status: String,
     created_by: String,
@@ -97,6 +104,9 @@ impl From<ItemRow> for ItemOut {
         ItemOut {
             id: r.id,
             name: r.name,
+            name_km: r.name_km,
+            name_fr: r.name_fr,
+            source_lang: r.source_lang,
             quantity: r.quantity,
             status: r.status,
             created_by: r.created_by,
@@ -112,7 +122,7 @@ impl From<ItemRow> for ItemOut {
 
 async fn list_items(State(pool): State<PgPool>) -> Result<Json<Vec<ItemOut>>, AppError> {
     let rows: Vec<ItemRow> = sqlx::query_as(
-        "SELECT id, name, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item ORDER BY created_at DESC"
+        "SELECT id, name, name_km, name_fr, source_lang, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item ORDER BY created_at DESC"
     )
     .fetch_all(&pool)
     .await?;
@@ -122,6 +132,9 @@ async fn list_items(State(pool): State<PgPool>) -> Result<Json<Vec<ItemOut>>, Ap
 #[derive(Debug, Deserialize)]
 struct CreateBody {
     name: String,
+    name_km: Option<String>,
+    name_fr: Option<String>,
+    source_lang: Option<String>,
     quantity: Option<String>,
 }
 
@@ -131,9 +144,12 @@ async fn create_item(
     axum::Json(body): axum::Json<CreateBody>,
 ) -> Result<(axum::http::StatusCode, Json<ItemOut>), AppError> {
     let row: ItemRow = sqlx::query_as(
-        "INSERT INTO food_note.item (name, quantity, status, created_by) VALUES ($1, $2, 'todo', $3) RETURNING id, name, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at"
+        "INSERT INTO food_note.item (name, name_km, name_fr, source_lang, quantity, status, created_by) VALUES ($1, $2, $3, $4, $5, 'todo', $6) RETURNING id, name, name_km, name_fr, source_lang, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at"
     )
     .bind(&body.name)
+    .bind(&body.name_km)
+    .bind(&body.name_fr)
+    .bind(&body.source_lang)
     .bind(&body.quantity)
     .bind(&claims.sub)
     .fetch_one(&pool)
@@ -187,7 +203,7 @@ async fn update_item(
     .execute(&mut *tx)
     .await?;
     let row: ItemRow = sqlx::query_as(
-        "SELECT id, name, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item WHERE id = $1"
+        "SELECT id, name, name_km, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at FROM food_note.item WHERE id = $1"
     )
     .bind(id)
     .fetch_one(&mut *tx)
@@ -196,6 +212,59 @@ async fn update_item(
     Ok(Json(ItemOut::from(row)))
 }
 
+#[derive(Debug, Deserialize)]
+struct TranslateBody {
+    text: String,
+    to: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TranslateOut {
+    translation: String,
+}
+
+async fn translate(
+    Extension(claims): Extension<Claims>,
+    axum::Json(body): axum::Json<TranslateBody>,
+) -> Result<Json<TranslateOut>, AppError> {
+    if body.text.chars().count() > 200 {
+        return Err(AppError::Validation("texte trop long (max 200 caractères)".into()));
+    }
+    let api_key = std::env::var("OPENCODE_API_KEY").map_err(|_| AppError::Internal("OPENCODE_API_KEY not set".into()))?;
+    let target_lang = if body.to == "km" { "khmer" } else { "français" };
+    let prompt = format!(
+        "Traduis ce texte en {} : {}. Réponds uniquement avec la traduction, sans explication.",
+        target_lang, body.text
+    );
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| AppError::ExternalApi(e.to_string()))?;
+    let resp = client
+        .post("https://opencode.ai/inference/go/openai/v1/chat/completions")
+        .header("Authorization", format!("Bearer {}", api_key))
+        .header("Content-Type", "application/json")
+        .header("User-Agent", "chetaku-rs/1.0")
+        .header("x-opencode-session", "food-note-translate")
+        .json(&serde_json::json!({
+            "model": "glm-4.7",
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 200
+        }))
+        .send()
+        .await
+        .map_err(|e| AppError::ExternalApi(e.to_string()))?;
+
+    let json: serde_json::Value = resp.json().await.map_err(|e| AppError::ExternalApi(e.to_string()))?;
+    let translation = json["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    Ok(Json(TranslateOut { translation }))
+}
 async fn delete_item(
     State(pool): State<PgPool>,
     Path(id): Path<i64>,
