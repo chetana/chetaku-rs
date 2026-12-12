@@ -36,6 +36,7 @@ pub fn router() -> Router<PgPool> {
         .route("/food-note/items", get(list_items).post(create_item))
         .route("/food-note/items/{id}", patch(update_item).delete(delete_item))
         .route("/food-note/translate", post(translate))
+        .route("/food-note/backfill", post(backfill))
         .layer(axum::middleware::from_fn_with_state(
             FoodNoteAuth {
                 authenticator: auth::authenticator_food_note(),
@@ -212,38 +213,20 @@ async fn update_item(
     Ok(Json(ItemOut::from(row)))
 }
 
-#[derive(Debug, Deserialize)]
-struct TranslateBody {
-    text: String,
-    to: String,
-}
-
-#[derive(Debug, Serialize)]
-struct TranslateOut {
-    translation: String,
-}
-
-async fn translate(
-    Extension(claims): Extension<Claims>,
-    axum::Json(body): axum::Json<TranslateBody>,
-) -> Result<Json<TranslateOut>, AppError> {
-    if body.text.chars().count() > 200 {
+async fn translate_text(text: &str, to: &str) -> Result<String, AppError> {
+    if text.chars().count() > 200 {
         return Err(AppError::Validation("texte trop long (max 200 caractères)".into()));
     }
     let api_key = std::env::var("OPENCODE_API_KEY").map_err(|_| AppError::Unavailable)?;
-    let target_lang = if body.to == "km" { "khmer" } else { "français" };
-    let prompt = if body.to == "km" {
+    let prompt = if to == "km" {
         format!(
-            "Traduis ce terme alimentaire en khmer. Réponds UNIQUEMENT avec la traduction khmère, rien d'autre, pas d'explication. \
-            Les termes alimentaires courants en khmer utilisent souvent des emprunts français ou anglais \
-            (ex: café = កាហ្វេ, beurre = ប័រ, pomme = ប៉ុម, carotte = ការ៉ុត, citron = ក្រូច). \
-            Ne traduis pas littéralement si un emprunt existe. Texte : {}",
-            body.text
+            "Traduis ce terme alimentaire en khmer. Réponds UNIQUEMENT avec la traduction khmère, rien d'autre, pas d'explication.             Les termes alimentaires courants en khmer utilisent souvent des emprunts français ou anglais             (ex: café = កាហ្វេ, beurre = ប័រ, pomme = ប៉ុម, carotte = ការ៉ុត, citron = ក្រូច).             Ne traduis pas littéralement si un emprunt existe. Texte : {}",
+            text
         )
     } else {
         format!(
             "Traduis ce texte en français. Réponds UNIQUEMENT avec la traduction, rien d'autre. Texte : {}",
-            body.text
+            text
         )
     };
 
@@ -271,17 +254,110 @@ async fn translate(
         .as_str()
         .unwrap_or("")
         .trim();
-    // Extraire seulement la partie khmère (caractères U+1780-U+17FF + espaces)
-    let translation = raw
-        .chars()
-        .filter(|c| (*c >= '\u{1780}' && *c <= '\u{17FF}') || *c == ' ' || *c == '\u{17D4}' || *c == '\u{17D5}')
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
 
+    let translation = if to == "km" {
+        raw.chars()
+            .filter(|c| (*c >= '\u{1780}' && *c <= '\u{17FF}') || *c == ' ' || *c == '\u{17D4}' || *c == '\u{17D5}')
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        raw.to_string()
+    };
+
+    Ok(translation)
+}
+
+#[derive(Debug, Deserialize)]
+struct TranslateBody {
+    text: String,
+    to: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TranslateOut {
+    translation: String,
+}
+
+async fn translate(
+    Extension(claims): Extension<Claims>,
+    axum::Json(body): axum::Json<TranslateBody>,
+) -> Result<Json<TranslateOut>, AppError> {
+    let translation = translate_text(&body.text, &body.to).await?;
     Ok(Json(TranslateOut { translation }))
 }
+
+async fn backfill(
+    State(pool): State<PgPool>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let rows: Vec<ItemRow> = sqlx::query_as(
+        "SELECT id, name, name_km, name_fr, source_lang, quantity, status, created_by, created_at, purchased_at, purchased_by, archived_at          FROM food_note.item          WHERE (name_km IS NULL OR btrim(name_km) = '') OR (name_fr IS NULL OR btrim(name_fr) = '')          ORDER BY created_at DESC          LIMIT 200"
+    )
+    .fetch_all(&pool)
+    .await?;
+
+    let mut updated = 0i64;
+    let mut errors: Vec<String> = Vec::new();
+
+    for r in rows {
+        let mut km = r.name_km.clone().unwrap_or_default();
+        let mut fr = r.name_fr.clone().unwrap_or_default();
+        if fr.trim().is_empty() {
+            fr = r.name.clone();
+        }
+        let km_empty = km.trim().is_empty();
+        let fr_empty = fr.trim().is_empty();
+
+        if km_empty && fr_empty {
+            continue;
+        }
+
+        if km_empty && !fr_empty {
+            match translate_text(fr.trim(), "km").await {
+                Ok(tr) if !tr.trim().is_empty() => {
+                    if let Err(e) = sqlx::query("UPDATE food_note.item SET name_km = $2 WHERE id = $1")
+                        .bind(r.id)
+                        .bind(&tr)
+                        .execute(&pool)
+                        .await
+                    {
+                        errors.push(format!("{}: db {}", r.id, e));
+                    } else {
+                        updated += 1;
+                    }
+                }
+                Ok(_) => errors.push(format!("{}: traduction khmer vide", r.id)),
+                Err(e) => errors.push(format!("{}: {}", r.id, e)),
+            }
+        } else if fr_empty && !km_empty {
+            match translate_text(km.trim(), "fr").await {
+                Ok(tr) if !tr.trim().is_empty() => {
+                    if let Err(e) = sqlx::query("UPDATE food_note.item SET name = $2, name_fr = $3 WHERE id = $1")
+                        .bind(r.id)
+                        .bind(&tr)
+                        .bind(&tr)
+                        .execute(&pool)
+                        .await
+                    {
+                        errors.push(format!("{}: db {}", r.id, e));
+                    } else {
+                        updated += 1;
+                    }
+                }
+                Ok(_) => errors.push(format!("{}: traduction française vide", r.id)),
+                Err(e) => errors.push(format!("{}: {}", r.id, e)),
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "updated": updated,
+        "errors": errors
+    })))
+}
+
 async fn delete_item(
     State(pool): State<PgPool>,
     Path(id): Path<i64>,
