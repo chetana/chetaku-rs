@@ -154,6 +154,9 @@ struct RawEvent {
     at: DateTime<Utc>,
     from_status: String,
     to_status: String,
+    /// accountId Jira de l'auteur du changement (jamais son nom). Absent = non relu.
+    #[serde(default)]
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -290,6 +293,9 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         }
         e.from_status = clip(&e.from_status, 40);
         e.to_status = clip(&e.to_status, 40);
+        if e.author.as_deref().is_some_and(|a| a.is_empty() || a.len() > 80 || !a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-'))) {
+            return err("author invalide (accountId : 1 à 80 caractères [A-Za-z0-9:_-])");
+        }
     }
     for d in &p.epic_days {
         if !ticket_key(&d.epic_key) || !["mesure", "reconstruit", "import"].contains(&d.source.as_str()) {
@@ -365,9 +371,12 @@ const SQL_TICKETS: &str = "INSERT INTO board.ticket (ticket_key, epic_key, statu
         history_since = COALESCE(EXCLUDED.history_since, board.ticket.history_since),
         observed_at = EXCLUDED.observed_at, origin = EXCLUDED.origin";
 
-const SQL_EVENTS: &str = "INSERT INTO board.ticket_status_event (ticket_key, at, from_status, to_status)
-    SELECT ticket_key, at, from_status, to_status FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, at timestamptz, from_status text, to_status text)
-    ON CONFLICT DO NOTHING";
+// Un lot peut répéter la même clé (ticket, instant, arrivée) : DISTINCT ON garde l'occurrence qui porte un auteur, sinon ON CONFLICT DO UPDATE refuserait tout le lot.
+// Une transition déjà là n'est jamais modifiée, sauf pour y poser l'auteur quand il manquait (rattrapage) ; un auteur connu n'est jamais écrasé.
+const SQL_EVENTS: &str = "INSERT INTO board.ticket_status_event (ticket_key, at, from_status, to_status, author)
+    SELECT DISTINCT ON (ticket_key, at, to_status) ticket_key, at, from_status, to_status, author FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, at timestamptz, from_status text, to_status text, author text)
+    ORDER BY ticket_key, at, to_status, (author IS NULL), author, from_status
+    ON CONFLICT (ticket_key, at, to_status) DO UPDATE SET author = EXCLUDED.author WHERE board.ticket_status_event.author IS NULL AND EXCLUDED.author IS NOT NULL";
 
 // Une mesure n'est jamais écrasée par une reconstruction ou un import.
 const SQL_DAYS: &str = "INSERT INTO board.epic_day (day, epic_key, source, counts)
@@ -514,6 +523,18 @@ pub struct WeekEvent {
     pub at: DateTime<Utc>,
     pub from_status: String,
     pub to_status: String,
+    pub author: Option<String>,
+}
+
+// Retour de fond (même règle que la vue SQL board.alertes_retours, 0002_alerte_retours.sql, source de vérité) : transition vers
+// « Retour recette » faite par Matthieu (accountId, relu dans le changelog Jira le 14/12/2026) depuis « Livré (Dev) », « To Do » ou « Done » (décision du 14/12 : un retour depuis Terminé compte).
+// Ici la règle sert seulement à poser la pastille « retour » sur la transition ; le dédoublonnage et le seuil sont ceux de la vue.
+const RETOUR_AUTEUR: &str = "622f32ff6a682400696f866a";
+const RETOUR_DEPARTS: [&str; 3] = ["Livré (Dev)", "To Do", "Done"];
+const RETOUR_ARRIVEE: &str = "Retour recette";
+
+fn retour_de_fond(e: &WeekEvent) -> bool {
+    e.author.as_deref() == Some(RETOUR_AUTEUR) && e.to_status == RETOUR_ARRIVEE && RETOUR_DEPARTS.contains(&e.from_status.as_str())
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -567,7 +588,7 @@ pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], d
         if !SHOWN.contains(&to) {
             continue;
         }
-        let back = (from == "Retour recette" && to == "En cours") || (from == "Livré (Dev)" && to == "Retour recette");
+        let back = retour_de_fond(e);
         put((e.epic_key.clone(), Some(e.ticket_key.clone())), c, "transitions", json!({ "at": e.at, "from": from, "to": to, "back": back }));
     }
 
@@ -627,7 +648,7 @@ pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], d
     })
 }
 
-const SQL_WEEK_EVENTS: &str = "SELECT e.ticket_key, t.epic_key, e.at, e.from_status, e.to_status
+const SQL_WEEK_EVENTS: &str = "SELECT e.ticket_key, t.epic_key, e.at, e.from_status, e.to_status, e.author
     FROM board.ticket_status_event e LEFT JOIN board.ticket t USING (ticket_key) WHERE e.at >= $1 ORDER BY e.at";
 // MR touchées par la fenêtre, avec tout leur historique (la comparaison de versions a besoin de la ligne précédente).
 const SQL_WEEK_MRS: &str = "SELECT m.id, m.mr_iid, m.observed_at, m.state, m.versions, m.ticket_key, t.epic_key, m.merged_at
@@ -749,9 +770,9 @@ mod tests {
         let days = week_days(d("2026-12-14"));
         let ev = vec![
             // 23:30 UTC le 10 = 00:30 le 11 à Paris
-            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-10T23:30:00Z"), from_status: "In Progress".into(), to_status: "Livré (Dev)".into() },
+            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-10T23:30:00Z"), from_status: "In Progress".into(), to_status: "Livré (Dev)".into(), author: None },
             // statut non affiché (À faire) : ignoré
-            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-09T09:00:00Z"), from_status: "Backlog".into(), to_status: "To Do".into() },
+            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-09T09:00:00Z"), from_status: "Backlog".into(), to_status: "To Do".into(), author: None },
         ];
         let v = assemble_week(&days, &ev, &[], &[], &Map::new());
         let line = &v["rows"][0]["lines"][0];
@@ -764,12 +785,44 @@ mod tests {
     }
 
     #[test]
-    fn aller_retour_marque_sur_la_transition() {
+    fn pastille_retour_seulement_pour_un_retour_de_fond() {
         let days = week_days(d("2026-12-14"));
-        let ev = vec![WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "Retour recette".into(), to_status: "In Progress".into() }];
-        let v = assemble_week(&days, &ev, &[], &[], &Map::new());
-        assert_eq!(v["rows"][0]["epic_key"], Value::Null);
-        assert_eq!(v["rows"][0]["lines"][0]["cells"][3]["transitions"][0]["back"], true);
+        let ev = |from: &str, to: &str, author: Option<&str>| WeekEvent {
+            ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: from.into(), to_status: to.into(), author: author.map(String::from),
+        };
+        let back = |e: WeekEvent| assemble_week(&days, &[e], &[], &[], &Map::new())["rows"][0]["lines"][0]["cells"][3]["transitions"][0]["back"].clone();
+        assert_eq!(RETOUR_AUTEUR, "622f32ff6a682400696f866a", "accountId de Matthieu : identique à 0002_alerte_retours.sql et build-semaine.py");
+        assert_eq!(RETOUR_DEPARTS, ["Livré (Dev)", "To Do", "Done"], "mêmes départs que board.retour_departs()");
+        assert_eq!(back(ev("Livré (Dev)", "Retour recette", Some(RETOUR_AUTEUR))), true);
+        assert_eq!(back(ev("To Do", "Retour recette", Some(RETOUR_AUTEUR))), true);
+        assert_eq!(back(ev("Done", "Retour recette", Some(RETOUR_AUTEUR))), true, "retour depuis Terminé : compte (décision du 14/12)");
+        assert_eq!(back(ev("Done", "Retour recette", Some("615d6168a707100069a57c89"))), false, "Done → Retour recette d'un autre auteur");
+        assert_eq!(back(ev("Done", "Livré (Dev)", Some(RETOUR_AUTEUR))), false, "Done → Livré (Dev) n'est pas un retour");
+        assert_eq!(back(ev("Livré (Dev)", "Retour recette", Some("615d6168a707100069a57c89"))), false, "recette de Chetana : pas un retour de fond");
+        assert_eq!(back(ev("Livré (Dev)", "Retour recette", None)), false, "auteur non relu");
+        assert_eq!(back(ev("In Progress", "Retour recette", Some(RETOUR_AUTEUR))), false, "départ non retenu");
+        assert_eq!(back(ev("Retour recette", "In Progress", Some(RETOUR_AUTEUR))), false, "Retour recette → En cours n'est plus un retour");
+        assert_eq!(back(ev("Livré (Dev)", "Done", Some(RETOUR_AUTEUR))), false, "arrivée autre que Retour recette (Matthieu clôt un ticket)");
+    }
+
+    #[test]
+    fn auteur_de_transition_accepte_un_account_id_et_refuse_le_reste() {
+        let ev = |a: Value| base(json!({ "ticket_events": [{ "ticket_key": "DAI-1", "at": "2026-12-14T10:00:00Z", "from_status": "Livré (Dev)", "to_status": "Retour recette", "author": a }] }));
+        assert!(validate(&ev(json!("622f32ff6a682400696f866a"))).is_ok());
+        assert!(validate(&ev(json!("712020:5bc3cd2a-59bd-4fda-80e2-977d408b9f58"))).is_ok());
+        assert!(validate(&ev(json!(null))).is_ok());
+        assert!(validate(&ev(json!("Matthieu Blot"))).is_err(), "un nom n'est pas un accountId");
+        assert!(validate(&ev(json!(""))).is_err());
+        assert!(validate(&ev(json!("a".repeat(81)))).is_err());
+        assert!(validate(&ev(json!("a".repeat(80)))).is_ok(), "80 caractères = limite acceptée");
+        assert!(validate(&ev(json!("a_b"))).is_ok(), "underscore accepté");
+        assert!(validate(&ev(json!("ABC"))).is_ok(), "majuscules acceptées");
+        let qm = format!("qm:{}:{}", "5bc3cd2a-59bd-4fda-80e2-977d408b9f58", "0123abcd-59bd-4fda-80e2-977d408b9f58");
+        assert!(validate(&ev(json!(qm))).is_ok(), "forme qm:uuid:uuid");
+        assert!(validate(&ev(json!("é0123"))).is_err(), "accent refusé");
+        assert!(validate(&ev(json!("a b"))).is_err(), "espace refusé");
+        assert!(validate(&ev(json!("a.b"))).is_err(), "point refusé");
+        assert!(validate(&ev(json!("a@b"))).is_err(), "arobase refusé");
     }
 
     #[test]
@@ -813,9 +866,9 @@ mod tests {
     fn titre_epic_repris_et_lignes_triees_epics_nommes_puis_hors_epic() {
         let days = week_days(d("2026-12-14"));
         let ev = vec![
-            WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
-            WeekEvent { ticket_key: "DAI-2".into(), epic_key: Some("DAI-1460".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
-            WeekEvent { ticket_key: "DAI-1".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
+            WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into(), author: None },
+            WeekEvent { ticket_key: "DAI-2".into(), epic_key: Some("DAI-1460".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into(), author: None },
+            WeekEvent { ticket_key: "DAI-1".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into(), author: None },
         ];
         let mut titles = Map::new();
         titles.insert("DAI-1346".into(), json!("Fichiers"));
