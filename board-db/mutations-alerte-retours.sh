@@ -4,7 +4,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; TMP="$(mktemp -d)"; BAD=0
 mut() { # nom ; ancien ; nouveau ; (optionnel) 2e ancien ; 2e nouveau
-  cp "$HERE"/0001_board.sql "$HERE"/0002_alerte_retours.sql "$TMP"/
+  rm -rf "$TMP"/*; cp -a "$HERE"/. "$TMP"/
   python3 - "$TMP/${F:-0002_alerte_retours.sql}" "$2" "$3" "${4:-}" "${5:-}" "${6:-}" "${7:-}" <<'PY' || { echo "ERREUR mutation « $1 » : texte introuvable ou non unique"; BAD=1; return; }
 import sys
 f, *pairs = sys.argv[1:]
@@ -18,8 +18,13 @@ for a, b in zip(pairs[0::2], pairs[1::2]):
 open(f, "w").write(s)
 PY
   out="$(SQL_DIR="$TMP" "$HERE"/test-alerte-retours.sh 2>&1)"; rc=$?
-  if [ $rc -ne 0 ]; then echo "TUÉE      $1  ← $(echo "$out" | grep -c '^FAIL') test(s) rouge(s) : $(echo "$out" | grep '^FAIL' | sed -E 's/^FAIL ([^ ]+ [^ ]+).*/\1/' | head -4 | tr '\n' ';')"; else case "$1" in "(équivalente)"*) echo "ÉQUIVALENTE $1 (survie attendue : le filtre de départ exclut déjà tout ce que la garde exclurait)";; *) echo "SURVIVANTE $1"; BAD=1;; esac; fi
+  if [ $rc -ne 0 ]; then echo "TUÉE      $1  ← $(echo "$out" | grep -c "^FAIL") FAIL : $(echo "$out" | grep '^FAIL' | sed -E 's/^FAIL ([^ ]+ [^ ]+).*/\1/' | head -4 | tr '\n' ';')"; else case "$1" in "(équivalente)"*) echo "ÉQUIVALENTE $1 (survie attendue : le filtre de départ exclut déjà tout ce que la garde exclurait)";; *) echo "SURVIVANTE $1"; BAD=1;; esac; fi
 }
+# Contrôle de départ : le SQL non muté doit tout passer, sinon les « kills » seraient du bruit (fichiers manquants, base absente...).
+cp -a "$HERE"/. "$TMP"/
+base="$(SQL_DIR="$TMP" "$HERE"/test-alerte-retours.sh 2>&1)"; brc=$?
+if [ $brc -ne 0 ] || [ "$(echo "$base" | grep -c '^FAIL')" != 0 ]; then echo "ABANDON : le SQL non muté n'est pas tout vert ($(echo "$base" | grep -c '^FAIL') FAIL, rc=$brc)"; echo "$base" | grep '^FAIL' | head -5; rm -rf "$TMP"; exit 2; fi
+echo "SQL non muté : tout vert ($(echo "$base" | grep -c '^OK') OK, 0 FAIL)"
 mut "auteur : = retour_auteur() → IS NOT NULL" "WHERE e.author = board.retour_auteur()" "WHERE e.author IS NOT NULL"
 mut "départ : from_status = ANY(departs) → true" "AND e.from_status = ANY (board.retour_departs())" "AND true"
 mut "(équivalente) vide seul : from<>to → true" "AND e.from_status <> e.to_status" "AND true"
