@@ -1,0 +1,530 @@
+//! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
+//! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
+//! Lecture : `GET /board/epics`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::{header, HeaderMap, HeaderValue, Method},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use tower_http::cors::{AllowHeaders, CorsLayer};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use crate::error::AppError;
+use crate::routes::runs::token_ok;
+
+pub const MAX_BODY: usize = 1024 * 1024;
+const MAX_ROWS: usize = 5000;
+const CACHE_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct BoardState {
+    pool: Option<PgPool>,
+    ingest_token: Option<String>,
+}
+
+fn cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    static C: std::sync::OnceLock<Mutex<Option<(Instant, Value)>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+/// Pool paresseux sur BOARD_DATABASE_URL ; absent → toutes les routes board répondent 404.
+pub fn router() -> Router<PgPool> {
+    let pool = std::env::var("BOARD_DATABASE_URL").ok().filter(|u| !u.is_empty()).and_then(|u| {
+        PgPoolOptions::new()
+            .max_connections(3)
+            .min_connections(0)
+            .idle_timeout(Duration::from_secs(10))
+            .connect_lazy(&u)
+            .ok()
+    });
+    router_with(BoardState { pool, ingest_token: std::env::var("BOARD_INGEST_TOKEN").ok() })
+}
+
+fn router_with(state: BoardState) -> Router<PgPool> {
+    // Lecture depuis le site seulement ; l'envoi des collecteurs (PC) n'est pas une requête de navigateur.
+    let cors = CorsLayer::new()
+        .allow_origin([HeaderValue::from_static("https://job-dashboard.chetana.fr"), HeaderValue::from_static("http://localhost:5173")])
+        .allow_methods([Method::GET])
+        .allow_headers(AllowHeaders::list([header::AUTHORIZATION, header::CONTENT_TYPE]));
+    Router::new()
+        .route("/board/epics", get(epics))
+        .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .layer(cors)
+        .with_state(state)
+}
+
+// ── validation ────────────────────────────────────────────────────────────────
+
+fn ident(s: &str, extra: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|c| c.is_ascii_alphanumeric() || extra.as_bytes().contains(&c))
+}
+
+fn source_name(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(|c| c.is_ascii_lowercase()) && ident(s, "-_", 32) && !s.bytes().any(|c| c.is_ascii_uppercase())
+}
+
+/// `DAI-1346` : 2 à 10 lettres majuscules, tiret, 1 à 6 chiffres.
+pub fn ticket_key(s: &str) -> bool {
+    match s.split_once('-') {
+        Some((p, n)) => (2..=10).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_uppercase()) && (1..=6).contains(&n.len()) && n.bytes().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+fn sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn err<T>(m: &str) -> Result<T, String> {
+    Err(m.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Payload {
+    source: String,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    status: String,
+    #[serde(default)]
+    error_class: Option<String>,
+    every_seconds: i32,
+    #[serde(default)]
+    data_as_of: Option<DateTime<Utc>>,
+    #[serde(default)]
+    epics: Vec<RawEpic>,
+    #[serde(default)]
+    tickets: Vec<RawTicket>,
+    #[serde(default)]
+    ticket_events: Vec<RawEvent>,
+    #[serde(default)]
+    epic_days: Vec<RawEpicDay>,
+    #[serde(default)]
+    mrs: Vec<RawMr>,
+    #[serde(default)]
+    items: Vec<RawItem>,
+    #[serde(default)]
+    decisions: Vec<RawDecision>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawEpic {
+    epic_key: String,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawTicket {
+    ticket_key: String,
+    #[serde(default)]
+    epic_key: Option<String>,
+    status: String,
+    #[serde(default)]
+    created_on: Option<NaiveDate>,
+    #[serde(default)]
+    status_changed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    history_since: Option<NaiveDate>,
+    observed_at: DateTime<Utc>,
+    origin: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawEvent {
+    ticket_key: String,
+    at: DateTime<Utc>,
+    from_status: String,
+    to_status: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawEpicDay {
+    day: NaiveDate,
+    epic_key: String,
+    source: String,
+    counts: Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawMr {
+    mr_iid: i32,
+    observed_at: DateTime<Utc>,
+    state: String,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    pipeline: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    approved: bool,
+    #[serde(default)]
+    threads_open: i32,
+    #[serde(default)]
+    threads_to_handle: i32,
+    #[serde(default)]
+    versions: Option<i32>,
+    #[serde(default)]
+    ticket_key: Option<String>,
+    #[serde(default)]
+    waiting_role: Option<String>,
+    #[serde(default)]
+    waiting_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    merged_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawItem {
+    item_no: i32,
+    status: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    owner_role: Option<String>,
+    #[serde(default)]
+    created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    closed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    last_activity_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    epic_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawDecision {
+    line_hash: String,
+    decided_on: NaiveDate,
+    #[serde(default)]
+    item_no: Option<i32>,
+    #[serde(default)]
+    sujet: Option<String>,
+    #[serde(default)]
+    statut: Option<String>,
+    #[serde(default)]
+    epic_key: Option<String>,
+    #[serde(default)]
+    mr_iid: Option<i32>,
+}
+
+/// Lignes nettoyées, prêtes à être envoyées en un seul paramètre jsonb par table.
+pub struct Clean {
+    pub payload: Payload,
+    pub rows: Value,
+    pub total: usize,
+}
+
+fn opt_key(k: &Option<String>) -> Result<(), String> {
+    match k {
+        Some(k) if !ticket_key(k) => err("clé de ticket ou d'epic invalide"),
+        _ => Ok(()),
+    }
+}
+
+pub fn validate(body: &[u8]) -> Result<Clean, String> {
+    let mut p: Payload = serde_json::from_slice(body).map_err(|e| format!("JSON invalide: {e}"))?;
+    if !source_name(&p.source) {
+        return err("source invalide (a-z 0-9 - _, ≤ 32)");
+    }
+    if !["ok", "error", "not_synced"].contains(&p.status.as_str()) {
+        return err("status invalide (ok, error, not_synced)");
+    }
+    if !(30..=604_800).contains(&p.every_seconds) {
+        return err("every_seconds hors bornes (30 à 604800)");
+    }
+    if p.ended_at < p.started_at {
+        return err("ended_at avant started_at");
+    }
+    if let Some(c) = &p.error_class {
+        if c.is_empty() || c.len() > 24 || !c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return err("error_class invalide (a-z _, ≤ 24)");
+        }
+    }
+    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len();
+    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len()].iter().any(|n| *n > MAX_ROWS) {
+        return Err(format!("trop de lignes (≤ {MAX_ROWS} par liste)"));
+    }
+    for e in &mut p.epics {
+        if !ticket_key(&e.epic_key) {
+            return err("epic_key invalide");
+        }
+        e.title = e.title.as_deref().map(|t| clip(t, 120));
+    }
+    for t in &mut p.tickets {
+        if !ticket_key(&t.ticket_key) || !(1..=40).contains(&t.status.chars().count()) {
+            return err("ticket invalide (clé ou statut)");
+        }
+        opt_key(&t.epic_key)?;
+        if !["jira", "jira_cache"].contains(&t.origin.as_str()) {
+            return err("origin invalide (jira, jira_cache)");
+        }
+        t.status = clip(&t.status, 40);
+    }
+    for e in &mut p.ticket_events {
+        if !ticket_key(&e.ticket_key) || e.from_status.is_empty() || e.to_status.is_empty() {
+            return err("transition invalide");
+        }
+        e.from_status = clip(&e.from_status, 40);
+        e.to_status = clip(&e.to_status, 40);
+    }
+    for d in &p.epic_days {
+        if !ticket_key(&d.epic_key) || !["mesure", "reconstruit", "import"].contains(&d.source.as_str()) {
+            return err("epic_day invalide (clé ou source)");
+        }
+        if d.counts.len() > 20 || d.counts.iter().any(|(k, v)| k.is_empty() || k.chars().count() > 24 || !v.as_u64().is_some_and(|n| n < 1_000_000)) {
+            return err("counts invalide (≤ 20 statuts, entiers positifs)");
+        }
+    }
+    for m in &mut p.mrs {
+        if m.mr_iid <= 0 || !["opened", "merged", "closed"].contains(&m.state.as_str()) {
+            return err("MR invalide (iid ou state)");
+        }
+        if m.head_sha.as_deref().is_some_and(|s| !sha(s)) {
+            return err("head_sha invalide");
+        }
+        if m.pipeline.as_deref().is_some_and(|s| s.is_empty() || s.len() > 24 || !s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')) {
+            return err("pipeline invalide (a-z _, ≤ 24)");
+        }
+        if m.waiting_role.as_deref().is_some_and(|r| r != "relecteur") {
+            return err("waiting_role invalide (rôle « relecteur » seulement, jamais une identité)");
+        }
+        if m.threads_open < 0 || m.threads_to_handle < 0 || m.versions.is_some_and(|v| v < 0) {
+            return err("compteur négatif");
+        }
+        opt_key(&m.ticket_key)?;
+    }
+    for i in &mut p.items {
+        if i.item_no <= 0 || i.status.is_empty() || i.status.len() > 24 {
+            return err("item invalide");
+        }
+        opt_key(&i.epic_key)?;
+        i.title = i.title.as_deref().map(|t| clip(t, 120));
+        i.owner_role = i.owner_role.as_deref().map(|t| clip(t, 24));
+    }
+    for d in &mut p.decisions {
+        if d.line_hash.len() != 40 || !d.line_hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return err("line_hash invalide (sha1 hexadécimal)");
+        }
+        opt_key(&d.epic_key)?;
+        d.sujet = d.sujet.as_deref().map(|t| clip(t, 120));
+        d.statut = d.statut.as_deref().map(|t| clip(t, 24));
+    }
+    let rows = json!({
+        "epics": p.epics, "tickets": p.tickets, "events": p.ticket_events, "days": p.epic_days,
+        "mrs": p.mrs, "items": p.items, "decisions": p.decisions,
+    });
+    Ok(Clean { payload: p, rows, total })
+}
+
+// ── écriture ──────────────────────────────────────────────────────────────────
+
+const SQL_EPICS: &str = "INSERT INTO board.epic (epic_key, title)
+    SELECT epic_key, title FROM jsonb_to_recordset($1::jsonb) AS x(epic_key text, title text)
+    ON CONFLICT (epic_key) DO UPDATE SET title = COALESCE(EXCLUDED.title, board.epic.title), updated_at = now()";
+
+// Un epic cité par un ticket, un jour ou un item existe toujours (clé étrangère) : créé sans titre s'il manque.
+const SQL_EPIC_REFS: &str = "INSERT INTO board.epic (epic_key)
+    SELECT DISTINCT k FROM (
+        SELECT x.epic_key AS k FROM jsonb_to_recordset($1::jsonb->'tickets') AS x(epic_key text)
+        UNION SELECT x.epic_key FROM jsonb_to_recordset($1::jsonb->'days') AS x(epic_key text)
+        UNION SELECT x.epic_key FROM jsonb_to_recordset($1::jsonb->'items') AS x(epic_key text)
+        UNION SELECT x.epic_key FROM jsonb_to_recordset($1::jsonb->'decisions') AS x(epic_key text)
+    ) r WHERE k IS NOT NULL ON CONFLICT (epic_key) DO NOTHING";
+
+const SQL_TICKETS: &str = "INSERT INTO board.ticket (ticket_key, epic_key, status, created_on, status_changed_at, history_since, observed_at, origin)
+    SELECT ticket_key, epic_key, status, created_on, status_changed_at, history_since, observed_at, origin
+    FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, epic_key text, status text, created_on date, status_changed_at timestamptz, history_since date, observed_at timestamptz, origin text)
+    ON CONFLICT (ticket_key) DO UPDATE SET
+        epic_key = COALESCE(EXCLUDED.epic_key, board.ticket.epic_key), status = EXCLUDED.status,
+        created_on = COALESCE(EXCLUDED.created_on, board.ticket.created_on),
+        status_changed_at = COALESCE(EXCLUDED.status_changed_at, board.ticket.status_changed_at),
+        history_since = COALESCE(EXCLUDED.history_since, board.ticket.history_since),
+        observed_at = EXCLUDED.observed_at, origin = EXCLUDED.origin";
+
+const SQL_EVENTS: &str = "INSERT INTO board.ticket_status_event (ticket_key, at, from_status, to_status)
+    SELECT ticket_key, at, from_status, to_status FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, at timestamptz, from_status text, to_status text)
+    ON CONFLICT DO NOTHING";
+
+// Une mesure n'est jamais écrasée par une reconstruction ou un import.
+const SQL_DAYS: &str = "INSERT INTO board.epic_day (day, epic_key, source, counts)
+    SELECT day, epic_key, source, counts FROM jsonb_to_recordset($1::jsonb) AS x(day date, epic_key text, source text, counts jsonb)
+    ON CONFLICT (day, epic_key) DO UPDATE SET source = EXCLUDED.source, counts = EXCLUDED.counts
+    WHERE board.epic_day.source <> 'mesure' OR EXCLUDED.source = 'mesure'";
+
+// Historique par empreinte : une ligne n'est ajoutée que si l'état observé a changé depuis la dernière.
+const SQL_MRS: &str = "WITH n AS (
+        SELECT x.*, md5(concat_ws('|', state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at)) AS fp
+        FROM jsonb_to_recordset($1::jsonb) AS x(mr_iid int, observed_at timestamptz, state text, head_sha text, pipeline text, draft boolean, approved boolean,
+             threads_open int, threads_to_handle int, versions int, ticket_key text, waiting_role text, waiting_since timestamptz, merged_at timestamptz))
+    INSERT INTO board.mr_state (mr_iid, observed_at, state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at, fingerprint)
+    SELECT mr_iid, observed_at, state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at, fp FROM n
+    WHERE NOT EXISTS (SELECT 1 FROM (SELECT fingerprint FROM board.mr_state m WHERE m.mr_iid = n.mr_iid ORDER BY id DESC LIMIT 1) l WHERE l.fingerprint = n.fp)";
+
+const SQL_ITEMS: &str = "INSERT INTO board.item (item_no, status, title, owner_role, created_at, closed_at, last_activity_at, epic_key)
+    SELECT item_no, status, title, owner_role, created_at, closed_at, last_activity_at, epic_key
+    FROM jsonb_to_recordset($1::jsonb) AS x(item_no int, status text, title text, owner_role text, created_at timestamptz, closed_at timestamptz, last_activity_at timestamptz, epic_key text)
+    ON CONFLICT (item_no) DO UPDATE SET status = EXCLUDED.status, title = EXCLUDED.title, owner_role = EXCLUDED.owner_role,
+        created_at = COALESCE(EXCLUDED.created_at, board.item.created_at), closed_at = EXCLUDED.closed_at,
+        last_activity_at = EXCLUDED.last_activity_at, epic_key = COALESCE(EXCLUDED.epic_key, board.item.epic_key)";
+
+const SQL_DECISIONS: &str = "INSERT INTO board.decision (line_hash, decided_on, item_no, sujet, statut, epic_key, mr_iid)
+    SELECT line_hash, decided_on, item_no, sujet, statut, epic_key, mr_iid
+    FROM jsonb_to_recordset($1::jsonb) AS x(line_hash text, decided_on date, item_no int, sujet text, statut text, epic_key text, mr_iid int)
+    ON CONFLICT (line_hash) DO NOTHING";
+
+// last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
+const SQL_SOURCE: &str = "INSERT INTO board.source_state (source, status, last_ok_at, last_attempt_at, data_as_of, error_class, every_seconds, rows_written)
+    VALUES ($1, $2, CASE WHEN $2 = 'ok' THEN now() END, now(), $3, $4, $5, $6)
+    ON CONFLICT (source) DO UPDATE SET status = EXCLUDED.status,
+        last_ok_at = COALESCE(EXCLUDED.last_ok_at, board.source_state.last_ok_at),
+        last_attempt_at = now(), data_as_of = COALESCE(EXCLUDED.data_as_of, board.source_state.data_as_of),
+        error_class = EXCLUDED.error_class, every_seconds = EXCLUDED.every_seconds, rows_written = EXCLUDED.rows_written";
+
+fn pool_of(s: &BoardState) -> Result<&PgPool, AppError> {
+    s.pool.as_ref().ok_or(AppError::NotFound)
+}
+
+async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::body::Bytes) -> Result<Json<Value>, AppError> {
+    let given = headers.get("x-board-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !token_ok(s.ingest_token.as_deref(), given) {
+        return Err(AppError::NotFound);
+    }
+    let pool = pool_of(&s)?;
+    let c = validate(&body).map_err(AppError::Validation)?;
+    let p = &c.payload;
+    let mut tx = pool.begin().await?;
+    sqlx::query(SQL_EPICS).bind(&c.rows["epics"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_EPIC_REFS).bind(&c.rows).execute(&mut *tx).await?;
+    sqlx::query(SQL_TICKETS).bind(&c.rows["tickets"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_EVENTS).bind(&c.rows["events"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_DAYS).bind(&c.rows["days"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_MRS).bind(&c.rows["mrs"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_ITEMS).bind(&c.rows["items"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_DECISIONS).bind(&c.rows["decisions"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_SOURCE)
+        .bind(&p.source).bind(&p.status).bind(p.data_as_of).bind(&p.error_class).bind(p.every_seconds).bind(c.total as i32)
+        .execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO board.collector_run (source, started_at, ended_at, status, rows_written, error_class) VALUES ($1,$2,$3,$4,$5,$6)")
+        .bind(&p.source).bind(p.started_at).bind(p.ended_at).bind(&p.status).bind(c.total as i32).bind(&p.error_class)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    *cache().lock().unwrap() = None;
+    Ok(Json(json!({ "source": p.source, "rows": c.total })))
+}
+
+// ── lecture ───────────────────────────────────────────────────────────────────
+
+/// JWT Logto + liste blanche, rien d'autre : le jeton machine ne lit pas le tableau.
+async fn guard_jwt(headers: &HeaderMap) -> Result<(), AppError> {
+    let Some(jwt) = crate::auth::bearer(headers) else { return Err(AppError::NotFound) };
+    let Some(auth) = crate::auth::authenticator() else { return Err(AppError::NotFound) };
+    let claims = auth.validate(jwt).await.map_err(|_| AppError::Unauthorized)?;
+    if crate::auth::allowed().permits(&claims) { Ok(()) } else { Err(AppError::Unauthorized) }
+}
+
+const SQL_EPICS_JSON: &str = "SELECT jsonb_build_object(
+    'schema_version', 1,
+    'epics', coalesce((SELECT jsonb_agg(card ORDER BY pct DESC NULLS LAST, epic_key) FROM board.v_epic_card), '[]'::jsonb),
+    'sources', coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY source) FROM board.v_source_freshness f), '[]'::jsonb),
+    'alerts', coalesce((SELECT jsonb_agg(to_jsonb(a) ORDER BY kind, ref) FROM board.v_alerts a), '[]'::jsonb))";
+
+async fn epics(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    if let Some((at, v)) = cache().lock().unwrap().as_ref() {
+        if at.elapsed() < CACHE_TTL {
+            return Ok(Json(with_server_time(v.clone())));
+        }
+    }
+    let (v,): (Value,) = sqlx::query_as(SQL_EPICS_JSON).fetch_one(pool).await?;
+    *cache().lock().unwrap() = Some((Instant::now(), v.clone()));
+    Ok(Json(with_server_time(v)))
+}
+
+// L'âge se calcule côté navigateur depuis cette horloge, jamais depuis celle du PC.
+fn with_server_time(mut v: Value) -> Value {
+    v["server_time"] = json!(Utc::now());
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base(extra: Value) -> Vec<u8> {
+        let mut v = json!({ "source": "gitlab", "started_at": "2026-12-14T10:00:00Z", "ended_at": "2026-12-14T10:00:05Z", "status": "ok", "every_seconds": 300 });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    #[test]
+    fn accepte_une_charge_minimale_et_complete() {
+        assert_eq!(validate(&base(json!({}))).unwrap().total, 0);
+        let c = validate(&base(json!({
+            "epics": [{ "epic_key": "DAI-1346", "title": "Fichiers" }],
+            "tickets": [{ "ticket_key": "DAI-1350", "epic_key": "DAI-1346", "status": "En cours", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" }],
+            "mrs": [{ "mr_iid": 1883, "observed_at": "2026-12-14T10:00:00Z", "state": "opened", "head_sha": "35dd3a355", "pipeline": "running", "ticket_key": "DAI-1350" }],
+            "epic_days": [{ "day": "2026-12-14", "epic_key": "DAI-1346", "source": "mesure", "counts": { "En cours": 3, "Terminé": 9 } }],
+        }))).unwrap();
+        assert_eq!(c.total, 4);
+    }
+
+    #[test]
+    fn refuse_champ_inconnu_texte_libre_et_identite() {
+        assert!(validate(&base(json!({ "mrs": [{ "mr_iid": 1, "observed_at": "2026-12-14T10:00:00Z", "state": "opened", "description": "texte libre" }] }))).is_err());
+        assert!(validate(&base(json!({ "mrs": [{ "mr_iid": 1, "observed_at": "2026-12-14T10:00:00Z", "state": "opened", "waiting_role": "kevin.tang2" }] }))).is_err());
+        assert!(validate(&base(json!({ "decisions": [{ "line_hash": "a".repeat(40), "decided_on": "2026-12-14", "question": "?" }] }))).is_err());
+    }
+
+    #[test]
+    fn refuse_cles_statuts_et_sources_dangereux() {
+        for bad in [json!({ "source": "Git Lab" }), json!({ "source": "../x" }), json!({ "status": "fini" }), json!({ "every_seconds": 5 }), json!({ "error_class": "Auth; DROP" })] {
+            assert!(validate(&base(bad.clone())).is_err(), "{bad}");
+        }
+        for k in ["dai-1", "DAI-", "DAI-1234567", "DAI-12a", "X-1", "DAI-1; DROP"] {
+            assert!(!ticket_key(k), "{k}");
+        }
+        assert!(ticket_key("DAI-1346"));
+        assert!(validate(&base(json!({ "tickets": [{ "ticket_key": "DAI-1", "status": "x", "observed_at": "2026-12-14T10:00:00Z", "origin": "autre" }] }))).is_err());
+    }
+
+    #[test]
+    fn tronque_les_titres_et_borne_les_listes() {
+        let c = validate(&base(json!({ "epics": [{ "epic_key": "DAI-1", "title": format!("a\u{0007}{}", "x".repeat(500)) }] }))).unwrap();
+        assert_eq!(c.payload.epics[0].title.as_deref().unwrap().chars().count(), 120);
+        let many: Vec<Value> = (0..=MAX_ROWS).map(|i| json!({ "epic_key": format!("DAI-{}", i % 999 + 1) })).collect();
+        assert!(validate(&base(json!({ "epics": many }))).is_err());
+    }
+
+    #[test]
+    fn refuse_des_comptes_non_entiers_ou_trop_nombreux() {
+        let d = |counts: Value| json!({ "epic_days": [{ "day": "2026-12-14", "epic_key": "DAI-1", "source": "mesure", "counts": counts }] });
+        assert!(validate(&base(d(json!({ "Terminé": -1 })))).is_err());
+        assert!(validate(&base(d(json!({ "Terminé": "x" })))).is_err());
+        assert!(validate(&base(d(json!({ "Terminé": 2 })))).is_ok());
+    }
+}

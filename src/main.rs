@@ -26,14 +26,25 @@ fn rl_map() -> &'static Mutex<HashMap<String, Vec<Instant>>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-// IP réelle du client via X-Forwarded-For (Scaleway le pose devant le container).
+// IP du client derrière Cloudflare puis Caddy. X-Forwarded-For se lit par la DROITE : Cloudflare AJOUTE l'IP réelle à ce qu'envoie
+// le client, donc le premier élément est falsifiable (un bot en tire une IP neuve par requête et contourne la limite).
+// 1) CF-Connecting-IP (posé par Cloudflare ; Caddy le retire des requêtes qui ne viennent pas de Cloudflare, voir infra/box/Caddyfile),
+// 2) sinon le DERNIER élément de X-Forwarded-For (ajouté par notre proxy), 3) sinon « unknown ».
 fn client_ip(req: &Request) -> String {
-    req.headers()
-        .get("x-forwarded-for")
+    let h = req.headers();
+    let valid = |s: &str| s.parse::<std::net::IpAddr>().is_ok();
+    h.get("cf-connecting-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter(|s| valid(s))
+        .or_else(|| {
+            h.get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -136,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
         // /lys porte son propre CORS et son garde d'auth ; TraceLayer et rate_limit ci-dessous le couvrent aussi.
         .merge(routes::lys::router())
         .merge(routes::dossiers::router())
+        .merge(routes::board::router())
         .layer(TraceLayer::new_for_http())
         .layer(from_fn(rate_limit))
         .with_state(pool);
@@ -147,4 +159,52 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use axum::{body::Body, routing::get as g};
+    use tower::ServiceExt;
+
+    // Même empilement que `main` : un fallback 404 (chemin de scanner) doit être limité comme le reste.
+    fn app() -> Router {
+        Router::new().route("/ok", g(|| async { "ok" })).fallback(|| async { StatusCode::NOT_FOUND }).layer(from_fn(rate_limit))
+    }
+
+    async fn hit(path: &str, headers: &[(&str, &str)]) -> StatusCode {
+        let mut r = axum::http::Request::builder().uri(path);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        app().oneshot(r.body(Body::empty()).unwrap()).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn limite_aussi_les_chemins_inconnus() {
+        let h = [("cf-connecting-ip", "198.51.100.10")];
+        for _ in 0..RL_MAX {
+            assert_eq!(hit("/wp-admin/.env", &h).await, StatusCode::NOT_FOUND);
+        }
+        assert_eq!(hit("/wp-admin/.env", &h).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(hit("/ok", &h).await, StatusCode::TOO_MANY_REQUESTS, "le quota est partagé entre toutes les routes");
+    }
+
+    #[tokio::test]
+    async fn un_xff_forge_a_gauche_ne_contourne_pas_la_limite() {
+        for i in 0..RL_MAX {
+            let forge = format!("10.9.{}.{}, 203.0.113.7", i / 250, i % 250);
+            assert_eq!(hit("/ok", &[("x-forwarded-for", &forge)]).await, StatusCode::OK);
+        }
+        assert_eq!(hit("/ok", &[("x-forwarded-for", "10.99.99.99, 203.0.113.7")]).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn cf_connecting_ip_invalide_est_ignore() {
+        let h = [("cf-connecting-ip", "pas-une-ip"), ("x-forwarded-for", "192.0.2.55")];
+        for _ in 0..RL_MAX {
+            hit("/ok", &h).await;
+        }
+        assert_eq!(hit("/ok", &[("x-forwarded-for", "192.0.2.55")]).await, StatusCode::TOO_MANY_REQUESTS);
+    }
 }
