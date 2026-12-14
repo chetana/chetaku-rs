@@ -44,8 +44,10 @@ mut "fenêtre : fuseau Paris → UTC" "timezone('Europe/Paris',
         board.workday_back"
 mut "fenêtre : jour non ouvré traité comme ouvré" "THEN 1 ELSE 0 END" "THEN 1 ELSE 1 END"
 mut "arrivée : filtre to_status = Retour recette retiré (M13)" "AND e.to_status = board.retour_arrivee()" "AND true"
-mut "départ : Done retiré des départs (M06 inversée, décision du 14/12)" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done']::text[]" "SELECT ARRAY['Livré (Dev)', 'To Do']::text[]"
-mut "départ : In Progress ajouté aux départs" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done']::text[]" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'In Progress']::text[]"
+mut "départ : Done retiré des départs (M06 inversée, décision du 14/12)" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé', 'Terminé(e)']::text[]" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Terminé', 'Terminé(e)']::text[]"
+mut "départ : Terminé retiré des départs" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé', 'Terminé(e)']::text[]" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé(e)']::text[]"
+mut "départ : Terminé(e) retiré des départs" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé', 'Terminé(e)']::text[]" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé']::text[]"
+mut "départ : In Progress ajouté aux départs" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé', 'Terminé(e)']::text[]" "SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé', 'Terminé(e)', 'In Progress']::text[]"
 mut "doublon : comparé aux retours de TOUS les auteurs (filtre auteur après le lag) (M16)" "WHERE e.author = board.retour_auteur()
           AND e.to_status" "WHERE e.to_status" "SELECT e.ticket_key, e.at,
                lag" "SELECT e.ticket_key, e.at, e.author,

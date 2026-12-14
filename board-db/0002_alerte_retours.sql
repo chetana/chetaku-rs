@@ -3,18 +3,20 @@
 -- À jouer par le propriétaire (admin) APRÈS 0001_board.sql. Rejouable.
 -- REJOUER 0002 si le rôle board_app a été créé ou recréé après elle : le GRANT UPDATE (author) n'est posé que si le rôle existe (sinon l'ingestion échoue en « permission denied »).
 -- Règle (la même que build-semaine.py : MATTHIEU_ACCOUNT_ID, DEPARTS_RETOUR, ARRIVEE_RETOUR, DELAI_DOUBLON, SEUIL_RETOURS ; ici une fonction par constante, jamais de valeur en dur dans la vue) :
---   un RETOUR DE FOND = transition vers « Retour recette » faite par Matthieu depuis « Livré (Dev) », « To Do » ou « Done » (décision du 14/12 : un retour depuis Terminé compte) ;
+--   un RETOUR DE FOND = transition vers « Retour recette » faite par le relecteur de recette (retour_auteur()) depuis « Livré (Dev) », « To Do » ou un statut terminé (« Done », « Terminé », « Terminé(e) » : noms Jira bruts, tous comptés ; décision du 14/12) ;
 --   ne comptent pas : les autres auteurs, les transitions vides, un retour du même auteur à moins de 10 min du PRÉCÉDENT retour qualifiant (gardé ou non) :
 --   la chaîne 09:00, 09:06, 09:12 ne fait donc qu'UN retour (09:12 est à 6 min de 09:06, même s'il est à 12 min de 09:00) ; build-semaine.py fait pareil ;
 --   alerte = au moins 2 retours de fond du même ticket sur les 5 derniers jours ouvrés (jour de Paris ; le jour de référence compte s'il est ouvré, sinon on remonte aux 5 derniers jours ouvrés ; fériés de board.holiday sautés).
 --   un retour fait un week-end ou un jour férié DANS la fenêtre compte (seuls les jours de début de fenêtre sautent les non ouvrés).
 -- Fonctions créées : retour_auteur, retour_departs, retour_arrivee, retour_doublon, retour_seuil, retour_fenetre_jours, retour_debut, retours_de_fond, alertes_retours (exactement ces noms ; le down.sql les retire).
 -- À FAIRE avant le 25/12/2027 : compléter board.holiday pour 2028 (0001_board.sql ~l.250), sinon les fériés 2028 ne sont pas sautés.
+-- DOWN : le down.sql supprime la colonne author : les auteurs sont PERDUS ; après un re-up, relancer le collecteur (home-automations/board) pour les reposer.
+-- from_status : à l'ingestion, pour un même (ticket, instant, arrivée) le premier arrivé gagne ; l'auteur connu n'est jamais écrasé par un autre (voir SQL_EVENTS, board.rs).
 -- Seuls les tickets présents dans board.ticket (donc du tableau) peuvent alerter : un ticket sans ligne board.ticket n'alerte jamais (JOIN voulu, testé).
 BEGIN;
 
 -- Auteur du changement Jira : on stocke l'accountId Jira. Le CHECK refuse les espaces, points, accents et e-mails ; il ne garantit PAS que la valeur est un accountId
--- (« Matthieu » ou « Matthieu-Blot » passeraient). La colonne n'est jamais renvoyée par l'API.
+-- (un prénom ou « prenom-nom » passeraient). La colonne n'est jamais renvoyée par l'API.
 -- 0001 ne stockait aucun nom ni e-mail ; on ajoute ici un identifiant pseudonyme (accountId), jamais exposé par l'API : la règle ne se calcule pas sans savoir qui a fait la transition.
 -- NULL = non relu : ne compte pour aucune alerte tant que le rattrapage n'est pas passé.
 -- Le droit UPDATE (author) donné à board_app (voir plus bas) permet de réécrire un auteur déjà posé hors de l'API ; la garantie « un auteur connu n'est jamais écrasé » ne vit que dans le WHERE de l'ingestion (SQL_EVENTS), sans trigger.
@@ -31,10 +33,10 @@ DO $$ BEGIN
 END $$;
 
 -- ── Constantes de la règle ──
--- accountId Jira du relecteur de recette (relu dans le changelog de DAI-1571, 14/12/2026). Seul auteur dont le retour est un « retour de fond ».
+-- accountId Jira du relecteur de recette (relu dans le changelog de DAI-1463, 14/12/2026 : le seul ticket dont l'accountId a été relu à la main). Seul auteur dont le retour est un « retour de fond ».
 CREATE OR REPLACE FUNCTION board.retour_auteur() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT '622f32ff6a682400696f866a'::text $$;
 -- Statuts de départ d'un retour de fond (noms Jira bruts, tels qu'enregistrés).
-CREATE OR REPLACE FUNCTION board.retour_departs() RETURNS text[] LANGUAGE sql IMMUTABLE AS $$ SELECT ARRAY['Livré (Dev)', 'To Do', 'Done']::text[] $$;
+CREATE OR REPLACE FUNCTION board.retour_departs() RETURNS text[] LANGUAGE sql IMMUTABLE AS $$ SELECT ARRAY['Livré (Dev)', 'To Do', 'Done', 'Terminé', 'Terminé(e)']::text[] $$;
 -- Statut d'arrivée.
 CREATE OR REPLACE FUNCTION board.retour_arrivee() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'Retour recette'::text $$;
 -- Deux retours du même auteur sur le même ticket à moins de cet écart = un seul retour.

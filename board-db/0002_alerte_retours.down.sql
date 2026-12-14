@@ -1,4 +1,6 @@
 -- Retour arrière de 0002 : remet la vue v_alerts de 0001, retire la règle et la colonne author. Ne touche à rien d'autre.
+-- Fonctions retirées : retour_auteur, retour_departs, retour_arrivee, retour_doublon, retour_seuil, retour_fenetre_jours, retour_debut, retours_de_fond, alertes_retours.
+-- ATTENTION : la colonne author est supprimée, donc les auteurs déjà relus sont PERDUS ; après un re-up de 0002, relancer le collecteur pour les reposer.
 BEGIN;
 CREATE OR REPLACE VIEW board.v_alerts AS
 SELECT 'aller_retour'::text AS kind, ticket_key AS ref, epic_key, count(*)::int AS n, NULL::text AS detail

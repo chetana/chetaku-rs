@@ -16,7 +16,7 @@ q() { psql -d $DB -tA -c "$1" 2>&1; }
 # attendu : liste « ticket:n » triée des alertes pour la référence donnée
 exp() { got="$(q "select string_agg(ticket_key||':'||n, ',' order by ticket_key) from board.alertes_retours('$2')")"; if [ "$got" = "$3" ]; then echo "OK   $1"; else echo "FAIL $1 (attendu '$3', reçu '$got')"; FAIL=1; fi; }
 REF='2026-12-14 12:00+01'   # lundi 14/12 : fenêtre = mardi 08/12 00:00 Paris → maintenant
-for k in 110 120 130 140 150 160 170 180 190 210 220 230 240 241 250 260 270 280 291 300 310 311 312 313 320 330 331 340 341; do tk DAI-$k; done   # DAI-350 n'a volontairement PAS de ligne board.ticket
+for k in 110 120 130 140 150 160 170 180 190 210 220 230 240 241 250 260 270 280 291 300 310 311 312 313 320 330 331 340 341 390 391; do tk DAI-$k; done   # DAI-350 n'a volontairement PAS de ligne board.ticket
 LD='Livré (Dev)'; RR='Retour recette'
 # 1. seuil : 1 retour = pas d'alerte ; 2 retours = alerte
 ev DAI-110 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"
@@ -47,6 +47,9 @@ ev DAI-310 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-310 '2026-12-11 10:0
 ev DAI-311 '2026-12-09 10:00+01' 'Done' "$RR" "'$C'"; ev DAI-311 '2026-12-11 10:00+01' 'Done' "$RR" "'$K'"
 ev DAI-312 '2026-12-09 10:00+01' 'Done' "$LD" "'$M'"; ev DAI-312 '2026-12-11 10:00+01' 'Done' "$LD" "'$M'"
 ev DAI-313 '2026-12-14 09:00+01' 'Done' "$RR" "'$M'"; ev DAI-313 '2026-12-14 09:05+01' 'To Do' "$RR" "'$M'"
+# 6c'. départs « Terminé » et « Terminé(e) » (noms Jira bruts, comme enregistrés par le collecteur) = retour de fond
+ev DAI-390 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-390 '2026-12-11 10:00+01' 'Terminé' "$RR" "'$M'"
+ev DAI-391 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-391 '2026-12-11 10:00+01' 'Terminé(e)' "$RR" "'$M'"
 # 6d. dédoublonnage par auteur : Chetana 09:00 puis Matthieu 09:05 et 09:20 = 2 (le passage de Chetana ne fusionne pas le 09:05)
 ev DAI-320 '2026-12-14 09:00+01' "$LD" "$RR" "'$C'"; ev DAI-320 '2026-12-14 09:05+01' "$LD" "$RR" "'$M'"; ev DAI-320 '2026-12-14 09:20+01' 'To Do' "$RR" "'$M'"
 # 6e. fériés (Noël 25/12/2026 dans board.holiday) : réf lun 28/12 → début 21/12 00:00 ; réf ven 25/12 (férié) → début 18/12 00:00
@@ -58,7 +61,7 @@ ev DAI-341 '2026-12-17 23:50+01' "$LD" "$RR" "'$M'"; ev DAI-341 '2026-12-25 10:0
 ev DAI-350 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-350 '2026-12-11 10:00+01' "$LD" "$RR" "'$M'"
 # 7. chaque cas ci-dessus est attendu seul ; le futur n'est pas compté
 ev DAI-110 '2026-12-14 13:00+01' "$LD" "$RR" "'$M'"
-exp "liste complète des alertes à la référence (seuls les cas qui doivent alerter y sont)" "$REF" "DAI-120:2,DAI-230:2,DAI-260:2,DAI-280:2,DAI-310:2,DAI-320:2"
+exp "liste complète des alertes à la référence (seuls les cas qui doivent alerter y sont)" "$REF" "DAI-120:2,DAI-230:2,DAI-260:2,DAI-280:2,DAI-310:2,DAI-320:2,DAI-390:2,DAI-391:2"
 # 8. cas isolés, plus précis que la liste globale
 n() { q "select coalesce(max(n),0) from board.alertes_retours('$REF') where ticket_key='$1'"; }
 chk() { if [ "$2" = "$3" ]; then echo "OK   $1"; else echo "FAIL $1 (attendu '$3', reçu '$2')"; FAIL=1; fi; }
@@ -90,6 +93,8 @@ chk "DAI-310 : LD→RR + Done→RR de Matthieu = 2 retours de fond (Done est un 
 chk "DAI-311 : Done→RR de Chetana et de Kevin = 0 (autres auteurs)" "$(n DAI-311)" "0"
 chk "DAI-312 : Done→Livré (Dev) par Matthieu ×2 = 0 (arrivée autre que Retour recette)" "$(n DAI-312)" "0"
 chk "DAI-313 : Done→RR 09:00 puis To Do→RR 09:05 du même auteur = 1 retour fusionné, 0 alerte" "$(n DAI-313)" "0"
+chk "DAI-390 : LD→RR + Terminé→RR de Matthieu = 2, alerte" "$(n DAI-390)" "2"
+chk "DAI-391 : LD→RR + Terminé(e)→RR de Matthieu = 2, alerte" "$(n DAI-391)" "2"
 chk "DAI-320 : Chetana 09:00, Matthieu 09:05 et 09:20 = 2 (le passage de Chetana ne fusionne pas)" "$(n DAI-320)" "2"
 nr() { q "select coalesce(max(n),0) from board.alertes_retours('$1') where ticket_key='$2'"; }
 chk "férié : réf lun 28/12, retour à 00:10 le 21/12 (début) + 28/12 = 2" "$(nr '2026-12-28 12:00+01' DAI-330)" "2"

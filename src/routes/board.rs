@@ -527,10 +527,10 @@ pub struct WeekEvent {
 }
 
 // Retour de fond (même règle que la vue SQL board.alertes_retours, 0002_alerte_retours.sql, source de vérité) : transition vers
-// « Retour recette » faite par Matthieu (accountId, relu dans le changelog Jira le 14/12/2026) depuis « Livré (Dev) », « To Do » ou « Done » (décision du 14/12 : un retour depuis Terminé compte).
+// « Retour recette » faite par Matthieu (accountId, relu dans le changelog Jira le 14/12/2026) depuis « Livré (Dev) », « To Do » ou un statut terminé (« Done », « Terminé », « Terminé(e) » : noms Jira bruts ; décision du 14/12).
 // Ici la règle sert seulement à poser la pastille « retour » sur la transition ; le dédoublonnage et le seuil sont ceux de la vue.
 const RETOUR_AUTEUR: &str = "622f32ff6a682400696f866a";
-const RETOUR_DEPARTS: [&str; 3] = ["Livré (Dev)", "To Do", "Done"];
+const RETOUR_DEPARTS: [&str; 5] = ["Livré (Dev)", "To Do", "Done", "Terminé", "Terminé(e)"];
 const RETOUR_ARRIVEE: &str = "Retour recette";
 
 fn retour_de_fond(e: &WeekEvent) -> bool {
@@ -792,10 +792,13 @@ mod tests {
         };
         let back = |e: WeekEvent| assemble_week(&days, &[e], &[], &[], &Map::new())["rows"][0]["lines"][0]["cells"][3]["transitions"][0]["back"].clone();
         assert_eq!(RETOUR_AUTEUR, "622f32ff6a682400696f866a", "accountId de Matthieu : identique à 0002_alerte_retours.sql et build-semaine.py");
-        assert_eq!(RETOUR_DEPARTS, ["Livré (Dev)", "To Do", "Done"], "mêmes départs que board.retour_departs()");
+        assert_eq!(RETOUR_DEPARTS, ["Livré (Dev)", "To Do", "Done", "Terminé", "Terminé(e)"], "mêmes départs que board.retour_departs()");
         assert_eq!(back(ev("Livré (Dev)", "Retour recette", Some(RETOUR_AUTEUR))), true);
         assert_eq!(back(ev("To Do", "Retour recette", Some(RETOUR_AUTEUR))), true);
         assert_eq!(back(ev("Done", "Retour recette", Some(RETOUR_AUTEUR))), true, "retour depuis Terminé : compte (décision du 14/12)");
+        assert_eq!(back(ev("Terminé", "Retour recette", Some(RETOUR_AUTEUR))), true, "départ « Terminé » (nom brut Jira)");
+        assert_eq!(back(ev("Terminé(e)", "Retour recette", Some(RETOUR_AUTEUR))), true, "départ « Terminé(e) » (nom brut Jira)");
+        assert_eq!(back(ev("Terminé(e)", "Retour recette", Some("615d6168a707100069a57c89"))), false, "Terminé(e) → Retour recette d'un autre auteur");
         assert_eq!(back(ev("Done", "Retour recette", Some("615d6168a707100069a57c89"))), false, "Done → Retour recette d'un autre auteur");
         assert_eq!(back(ev("Done", "Livré (Dev)", Some(RETOUR_AUTEUR))), false, "Done → Livré (Dev) n'est pas un retour");
         assert_eq!(back(ev("Livré (Dev)", "Retour recette", Some("615d6168a707100069a57c89"))), false, "recette de Chetana : pas un retour de fond");
