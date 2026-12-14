@@ -1,6 +1,6 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
-//! Lecture : `GET /board/epics`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! Lecture : `GET /board/epics` et `GET /board/week`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -8,7 +8,8 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc, Weekday};
+use chrono_tz::Europe::Paris;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -57,6 +58,7 @@ fn router_with(state: BoardState) -> Router<PgPool> {
         .allow_headers(AllowHeaders::list([header::AUTHORIZATION, header::CONTENT_TYPE]));
     Router::new()
         .route("/board/epics", get(epics))
+        .route("/board/week", get(week))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -431,6 +433,7 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
         .execute(&mut *tx).await?;
     tx.commit().await?;
     *cache().lock().unwrap() = None;
+    *week_cache().lock().unwrap() = None;
     Ok(Json(json!({ "source": p.source, "rows": c.total })))
 }
 
@@ -467,6 +470,202 @@ async fn epics(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<V
 fn with_server_time(mut v: Value) -> Value {
     v["server_time"] = json!(Utc::now());
     v
+}
+
+// ── page Semaine ──────────────────────────────────────────────────────────────
+// Tableau ticket × 5 derniers jours ouvrés : transitions Jira, MR fusionnées ou relancées, décisions. Aucune valeur inventée :
+// une case vide reste vide. « Relancée » = nouvelle version observée par le collecteur (jour de l'observation, pas du push).
+
+const SHOWN: [&str; 4] = ["En cours", "Retour recette", "Livré (Dev)", "Terminé"];
+const JOURS: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
+
+/// Mêmes règles que build-semaine.py (NORM + BNORM) et board.bucket.
+fn bucket(s: &str) -> &str {
+    match s {
+        "In Progress" | "Blocked" | "Tech review" => "En cours",
+        "Done" | "Terminé(e)" => "Terminé",
+        "To Do" | "Backlog" => "À faire",
+        o => o,
+    }
+}
+
+/// 5 derniers jours ouvrés, aujourd'hui inclus s'il l'est, du plus ancien au plus récent (fériés non exclus, comme l'artifact).
+pub fn week_days(today: NaiveDate) -> Vec<NaiveDate> {
+    let mut v = Vec::with_capacity(5);
+    let mut d = today;
+    while v.len() < 5 {
+        if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+            v.push(d);
+        }
+        d = d.pred_opt().unwrap_or(d);
+    }
+    v.reverse();
+    v
+}
+
+fn paris_day(t: DateTime<Utc>) -> NaiveDate {
+    t.with_timezone(&Paris).date_naive()
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WeekEvent {
+    pub ticket_key: String,
+    pub epic_key: Option<String>,
+    pub at: DateTime<Utc>,
+    pub from_status: String,
+    pub to_status: String,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WeekMr {
+    pub id: i64,
+    pub mr_iid: i32,
+    pub observed_at: DateTime<Utc>,
+    pub state: String,
+    pub versions: Option<i32>,
+    pub ticket_key: Option<String>,
+    pub epic_key: Option<String>,
+    pub merged_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct WeekDecision {
+    pub decided_on: NaiveDate,
+    pub item_no: Option<i32>,
+    pub sujet: Option<String>,
+    pub statut: Option<String>,
+    pub epic_key: Option<String>,
+}
+
+type LineKey = (Option<String>, Option<String>); // (epic, ticket)
+
+fn natural(k: &Option<String>) -> (u8, String, u32) {
+    match k {
+        None => (1, String::new(), 0),
+        Some(k) => {
+            let (p, n) = k.split_once('-').unwrap_or((k, "0"));
+            (0, p.to_string(), n.parse().unwrap_or(0))
+        }
+    }
+}
+
+pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], decisions: &[WeekDecision], titles: &Map<String, Value>) -> Value {
+    use std::collections::BTreeMap;
+    let col = |d: NaiveDate| days.iter().position(|x| *x == d);
+    let empty = || json!({ "transitions": [], "mrs": [], "decisions": [] });
+    let mut lines: BTreeMap<LineKey, Vec<Value>> = BTreeMap::new();
+    let mut put = |key: LineKey, c: usize, field: &str, item: Value| {
+        let cells = lines.entry(key).or_insert_with(|| (0..days.len()).map(|_| empty()).collect());
+        cells[c][field].as_array_mut().unwrap().push(item);
+    };
+
+    let mut evs: Vec<&WeekEvent> = events.iter().collect();
+    evs.sort_by_key(|e| e.at);
+    for e in evs {
+        let (from, to) = (bucket(&e.from_status), bucket(&e.to_status));
+        let Some(c) = col(paris_day(e.at)) else { continue };
+        if !SHOWN.contains(&to) {
+            continue;
+        }
+        let back = (from == "Retour recette" && to == "En cours") || (from == "Livré (Dev)" && to == "Retour recette");
+        put((e.epic_key.clone(), Some(e.ticket_key.clone())), c, "transitions", json!({ "at": e.at, "from": from, "to": to, "back": back }));
+    }
+
+    let mut by_iid: BTreeMap<i32, Vec<&WeekMr>> = BTreeMap::new();
+    for m in mrs {
+        by_iid.entry(m.mr_iid).or_default().push(m);
+    }
+    for (iid, mut rows) in by_iid {
+        rows.sort_by_key(|m| m.id);
+        let mut prev: Option<i32> = None;
+        let mut merged_done = false;
+        for m in rows {
+            let key = (m.epic_key.clone(), m.ticket_key.clone());
+            if m.state == "merged" && !merged_done {
+                merged_done = true;
+                if let Some(c) = m.merged_at.and_then(|t| col(paris_day(t))) {
+                    put(key.clone(), c, "mrs", json!({ "iid": iid, "label": "fusionnée", "version": null }));
+                }
+            }
+            if let (Some(v), Some(p)) = (m.versions, prev) {
+                if v > p {
+                    if let Some(c) = col(paris_day(m.observed_at)) {
+                        put(key, c, "mrs", json!({ "iid": iid, "label": "relancée", "version": v }));
+                    }
+                }
+            }
+            prev = m.versions.or(prev);
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for d in decisions {
+        let Some(c) = col(d.decided_on) else { continue };
+        if !seen.insert((d.decided_on, d.sujet.clone(), d.epic_key.clone())) {
+            continue;
+        }
+        put((d.epic_key.clone(), None), c, "decisions", json!({ "item": d.item_no, "sujet": d.sujet, "statut": d.statut }));
+    }
+
+    let mut rows: Vec<Value> = Vec::new();
+    let mut epics: Vec<Option<String>> = lines.keys().map(|(e, _)| e.clone()).collect();
+    epics.dedup();
+    epics.sort_by_key(natural);
+    epics.dedup();
+    for e in epics {
+        let mut ls: Vec<(&LineKey, &Vec<Value>)> = lines.iter().filter(|((ek, _), _)| *ek == e).collect();
+        ls.sort_by_key(|((_, t), _)| natural(t));
+        rows.push(json!({
+            "epic_key": e,
+            "title": e.as_ref().and_then(|k| titles.get(k)).cloned().unwrap_or(Value::Null),
+            "lines": ls.iter().map(|((_, t), cells)| json!({ "ticket": t, "cells": cells })).collect::<Vec<_>>(),
+        }));
+    }
+    json!({
+        "days": days.iter().map(|d| json!({ "date": d.to_string(), "label": format!("{} {:02}/{:02}", JOURS[d.weekday().num_days_from_monday() as usize], d.day(), d.month()) })).collect::<Vec<_>>(),
+        "rows": rows,
+    })
+}
+
+const SQL_WEEK_EVENTS: &str = "SELECT e.ticket_key, t.epic_key, e.at, e.from_status, e.to_status
+    FROM board.ticket_status_event e LEFT JOIN board.ticket t USING (ticket_key) WHERE e.at >= $1 ORDER BY e.at";
+// MR touchées par la fenêtre, avec tout leur historique (la comparaison de versions a besoin de la ligne précédente).
+const SQL_WEEK_MRS: &str = "SELECT m.id, m.mr_iid, m.observed_at, m.state, m.versions, m.ticket_key, t.epic_key, m.merged_at
+    FROM board.mr_state m LEFT JOIN board.ticket t USING (ticket_key)
+    WHERE m.mr_iid IN (SELECT mr_iid FROM board.mr_state WHERE observed_at >= $1 OR merged_at >= $1) ORDER BY m.mr_iid, m.id";
+const SQL_WEEK_DECISIONS: &str = "SELECT DISTINCT ON (decided_on, sujet, epic_key) decided_on, item_no, sujet, statut, epic_key
+    FROM board.decision WHERE decided_on >= $1::date ORDER BY decided_on, sujet, epic_key, line_hash";
+const SQL_WEEK_META: &str = "SELECT jsonb_build_object(
+    'titles', coalesce((SELECT jsonb_object_agg(epic_key, title) FROM board.epic WHERE title IS NOT NULL), '{}'::jsonb),
+    'sources', coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY source) FROM board.v_source_freshness f), '[]'::jsonb),
+    'alerts', coalesce((SELECT jsonb_agg(to_jsonb(a) ORDER BY kind, ref) FROM board.v_alerts a), '[]'::jsonb))";
+
+fn week_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    static C: std::sync::OnceLock<Mutex<Option<(Instant, Value)>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+
+async fn week(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    if let Some((at, v)) = week_cache().lock().unwrap().as_ref() {
+        if at.elapsed() < CACHE_TTL {
+            return Ok(Json(with_server_time(v.clone())));
+        }
+    }
+    let days = week_days(Utc::now().with_timezone(&Paris).date_naive());
+    let start = Paris.from_local_datetime(&days[0].and_hms_opt(0, 0, 0).unwrap()).earliest().map(|t| t.with_timezone(&Utc)).unwrap_or_else(Utc::now);
+    let events: Vec<WeekEvent> = sqlx::query_as(SQL_WEEK_EVENTS).bind(start).fetch_all(pool).await?;
+    let mrs: Vec<WeekMr> = sqlx::query_as(SQL_WEEK_MRS).bind(start).fetch_all(pool).await?;
+    let decisions: Vec<WeekDecision> = sqlx::query_as(SQL_WEEK_DECISIONS).bind(start).fetch_all(pool).await?;
+    let (meta,): (Value,) = sqlx::query_as(SQL_WEEK_META).fetch_one(pool).await?;
+    let titles = meta["titles"].as_object().cloned().unwrap_or_default();
+    let mut v = assemble_week(&days, &events, &mrs, &decisions, &titles);
+    v["schema_version"] = json!(1);
+    v["sources"] = meta["sources"].clone();
+    v["alerts"] = meta["alerts"].clone();
+    *week_cache().lock().unwrap() = Some((Instant::now(), v.clone()));
+    Ok(Json(with_server_time(v)))
 }
 
 #[cfg(test)]
@@ -526,5 +725,112 @@ mod tests {
         assert!(validate(&base(d(json!({ "Terminé": -1 })))).is_err());
         assert!(validate(&base(d(json!({ "Terminé": "x" })))).is_err());
         assert!(validate(&base(d(json!({ "Terminé": 2 })))).is_ok());
+    }
+
+    // ── page Semaine ──
+    fn d(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn fenetre_de_cinq_jours_ouvres_sans_week_end() {
+        // lundi 14/12/2026 : remonte sur la semaine précédente, week-end sauté
+        let w = week_days(d("2026-12-14"));
+        assert_eq!(w, vec![d("2026-12-08"), d("2026-12-09"), d("2026-12-10"), d("2026-12-11"), d("2026-12-14")]);
+        // dimanche : le dernier jour ouvré est le vendredi
+        assert_eq!(week_days(d("2026-12-13")).last(), Some(&d("2026-12-11")));
+    }
+
+    #[test]
+    fn transition_rangee_par_ticket_et_jour_paris_avec_statuts_normalises() {
+        let days = week_days(d("2026-12-14"));
+        let ev = vec![
+            // 23:30 UTC le 10 = 00:30 le 11 à Paris
+            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-10T23:30:00Z"), from_status: "In Progress".into(), to_status: "Livré (Dev)".into() },
+            // statut non affiché (À faire) : ignoré
+            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-09T09:00:00Z"), from_status: "Backlog".into(), to_status: "To Do".into() },
+        ];
+        let v = assemble_week(&days, &ev, &[], &[], &Map::new());
+        let line = &v["rows"][0]["lines"][0];
+        assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(v["rows"][0]["epic_key"], "DAI-1346");
+        assert_eq!(line["ticket"], "DAI-1350");
+        assert_eq!(line["cells"][3]["transitions"][0]["from"], "En cours");
+        assert_eq!(line["cells"][3]["transitions"][0]["to"], "Livré (Dev)");
+        assert_eq!(line["cells"][2]["transitions"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn aller_retour_marque_sur_la_transition() {
+        let days = week_days(d("2026-12-14"));
+        let ev = vec![WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "Retour recette".into(), to_status: "In Progress".into() }];
+        let v = assemble_week(&days, &ev, &[], &[], &Map::new());
+        assert_eq!(v["rows"][0]["epic_key"], Value::Null);
+        assert_eq!(v["rows"][0]["lines"][0]["cells"][3]["transitions"][0]["back"], true);
+    }
+
+    #[test]
+    fn mr_fusionnee_et_relancee_seulement_sur_changement_observe() {
+        let days = week_days(d("2026-12-14"));
+        let mr = |id, iid, obs: &str, state: &str, v: Option<i32>, merged: Option<&str>| WeekMr {
+            id, mr_iid: iid, observed_at: at(obs), state: state.into(), versions: v, ticket_key: Some("DAI-1350".into()),
+            epic_key: Some("DAI-1346".into()), merged_at: merged.map(at),
+        };
+        let mrs = vec![
+            mr(1, 1883, "2026-12-08T08:00:00Z", "opened", Some(1), None), // 1re observation : ni « ouverte » ni « relancée »
+            mr(2, 1883, "2026-12-10T08:00:00Z", "opened", Some(2), None), // v2 observée le 10
+            mr(3, 1883, "2026-12-11T08:00:00Z", "opened", Some(2), None), // même version : rien
+            mr(4, 1883, "2026-12-14T08:00:00Z", "merged", Some(2), Some("2026-12-14T07:50:00Z")),
+            mr(5, 1900, "2026-12-14T08:00:00Z", "merged", Some(1), Some("2026-11-02T07:50:00Z")), // fusionnée hors fenêtre
+        ];
+        let v = assemble_week(&days, &[], &mrs, &[], &Map::new());
+        let cells = &v["rows"][0]["lines"][0]["cells"];
+        assert_eq!(cells[2]["mrs"][0], json!({ "iid": 1883, "label": "relancée", "version": 2 }));
+        assert_eq!(cells[3]["mrs"].as_array().unwrap().len(), 0);
+        assert_eq!(cells[4]["mrs"][0], json!({ "iid": 1883, "label": "fusionnée", "version": null }));
+        assert_eq!(v["rows"].as_array().unwrap().len(), 1, "MR 1900 hors fenêtre ignorée");
+    }
+
+    #[test]
+    fn decisions_dedoublonnees_dans_la_ligne_epic_sans_ticket() {
+        let days = week_days(d("2026-12-14"));
+        let dec = vec![
+            WeekDecision { decided_on: d("2026-12-11"), item_no: Some(7), sujet: Some("Garder le rate-limit".into()), statut: Some("tranchée".into()), epic_key: Some("DAI-1346".into()) },
+            WeekDecision { decided_on: d("2026-12-11"), item_no: Some(7), sujet: Some("Garder le rate-limit".into()), statut: Some("tranchée".into()), epic_key: Some("DAI-1346".into()) },
+            WeekDecision { decided_on: d("2026-11-01"), item_no: None, sujet: Some("hors fenêtre".into()), statut: None, epic_key: None },
+        ];
+        let v = assemble_week(&days, &[], &[], &dec, &Map::new());
+        let line = &v["rows"][0]["lines"][0];
+        assert_eq!(line["ticket"], Value::Null);
+        assert_eq!(line["cells"][3]["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn titre_epic_repris_et_lignes_triees_epics_nommes_puis_hors_epic() {
+        let days = week_days(d("2026-12-14"));
+        let ev = vec![
+            WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
+            WeekEvent { ticket_key: "DAI-2".into(), epic_key: Some("DAI-1460".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
+            WeekEvent { ticket_key: "DAI-1".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
+        ];
+        let mut titles = Map::new();
+        titles.insert("DAI-1346".into(), json!("Fichiers"));
+        let v = assemble_week(&days, &ev, &[], &[], &titles);
+        let keys: Vec<Value> = v["rows"].as_array().unwrap().iter().map(|r| r["epic_key"].clone()).collect();
+        assert_eq!(keys, vec![json!("DAI-1346"), json!("DAI-1460"), Value::Null]);
+        assert_eq!(v["rows"][0]["title"], "Fichiers");
+    }
+
+    #[test]
+    fn jours_serialises_en_iso_et_etiquette_francaise() {
+        let days = week_days(d("2026-12-14"));
+        let v = assemble_week(&days, &[], &[], &[], &Map::new());
+        assert_eq!(v["days"][0], json!({ "date": "2026-12-08", "label": "mar. 08/12" }));
+        assert_eq!(v["days"].as_array().unwrap().len(), 5);
+        assert_eq!(v["rows"].as_array().unwrap().len(), 0);
     }
 }
