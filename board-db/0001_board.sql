@@ -238,10 +238,10 @@ SELECT p.epic_key, p.pct,
         'waiting_since', m.waiting_since, 'observed_at', m.observed_at) ORDER BY m.mr_iid DESC)
         FROM board.v_mr_current m WHERE m.epic_key = p.epic_key AND m.state = 'opened'), '[]'::jsonb),
   'decisions', jsonb_build_object(
-        'count', (SELECT count(*) FROM board.decision d WHERE d.epic_key = p.epic_key),
+        'count', (SELECT count(DISTINCT (d.decided_on, d.sujet)) FROM board.decision d WHERE d.epic_key = p.epic_key),
         'last', coalesce((SELECT jsonb_agg(jsonb_build_object('on', x.decided_on, 'item', x.item_no, 'sujet', x.sujet, 'statut', x.statut)
                 ORDER BY x.decided_on DESC, x.line_hash)
-                FROM (SELECT * FROM board.decision d WHERE d.epic_key = p.epic_key ORDER BY decided_on DESC, line_hash LIMIT 5) x), '[]'::jsonb)),
+                FROM (SELECT DISTINCT ON (decided_on, sujet) * FROM board.decision d WHERE d.epic_key = p.epic_key ORDER BY decided_on DESC, sujet, line_hash LIMIT 5) x), '[]'::jsonb)),
   'alerts', coalesce((SELECT jsonb_agg(jsonb_build_object('kind', a.kind, 'ref', a.ref, 'n', a.n, 'detail', a.detail) ORDER BY a.kind, a.ref)
         FROM board.v_alerts a WHERE a.epic_key = p.epic_key), '[]'::jsonb)
  ) AS card
