@@ -16,6 +16,7 @@ pub mod automations;
 pub mod digest;
 pub mod live_sessions;
 pub mod impacts;
+pub mod food_note;
 pub mod lys;
 pub mod lys_chat;
 pub mod lys_docs;

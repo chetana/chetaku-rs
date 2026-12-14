@@ -233,7 +233,30 @@ pub fn allowed_lys() -> Arc<Allowed> {
     A.get_or_init(|| Arc::new(allowed_lys_from(std::env::var("LYS_ALLOWED_SUBS").ok().as_deref()))).clone()
 }
 
+/// Authenticator de food-note : même Logto, audience propre (`FOOD_NOTE_LOGTO_AUDIENCE`).
+pub fn authenticator_food_note() -> Option<Arc<Authenticator>> {
+    static A: OnceLock<Option<Arc<Authenticator>>> = OnceLock::new();
+    A.get_or_init(|| {
+        authenticator_from(
+            std::env::var("LOGTO_ENDPOINT").ok().as_deref(),
+            std::env::var("FOOD_NOTE_LOGTO_AUDIENCE").ok().as_deref(),
+        )
+        .map(Arc::new)
+    })
+    .clone()
+}
+
+/// Liste blanche food-note : `sub` uniquement ; variable absente ou vide → personne.
+pub fn allowed_food_note() -> Arc<Allowed> {
+    static A: OnceLock<Arc<Allowed>> = OnceLock::new();
+    A.get_or_init(|| Arc::new(allowed_food_note_from(std::env::var("FOOD_NOTE_ALLOWED_SUBS").ok().as_deref()))).clone()
+}
+
 fn allowed_lys_from(subs: Option<&str>) -> Allowed {
+    Allowed::new(subs.unwrap_or(""), "")
+}
+
+fn allowed_food_note_from(subs: Option<&str>) -> Allowed {
     Allowed::new(subs.unwrap_or(""), "")
 }
 
