@@ -16,7 +16,7 @@ q() { psql -d $DB -tA -c "$1" 2>&1; }
 # attendu : liste « ticket:n » triée des alertes pour la référence donnée
 exp() { got="$(q "select string_agg(ticket_key||':'||n, ',' order by ticket_key) from board.alertes_retours('$2')")"; if [ "$got" = "$3" ]; then echo "OK   $1"; else echo "FAIL $1 (attendu '$3', reçu '$got')"; FAIL=1; fi; }
 REF='2026-12-14 12:00+01'   # lundi 14/12 : fenêtre = mardi 08/12 00:00 Paris → maintenant
-for k in 110 120 130 140 150 160 170 180 190 210 220 230 240 241 250 260 270 280 291 300 310 311 312 313 320 330 331 340 341 390 391; do tk DAI-$k; done   # DAI-350 n'a volontairement PAS de ligne board.ticket
+for k in 110 120 130 140 150 160 170 180 190 210 220 230 240 241 250 260 270 280 291 300 310 311 312 313 320 330 331 340 341 390 391 392; do tk DAI-$k; done   # DAI-350 n'a volontairement PAS de ligne board.ticket
 LD='Livré (Dev)'; RR='Retour recette'
 # 1. seuil : 1 retour = pas d'alerte ; 2 retours = alerte
 ev DAI-110 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"
@@ -50,6 +50,8 @@ ev DAI-313 '2026-12-14 09:00+01' 'Done' "$RR" "'$M'"; ev DAI-313 '2026-12-14 09:
 # 6c'. départs « Terminé » et « Terminé(e) » (noms Jira bruts, comme enregistrés par le collecteur) = retour de fond
 ev DAI-390 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-390 '2026-12-11 10:00+01' 'Terminé' "$RR" "'$M'"
 ev DAI-391 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-391 '2026-12-11 10:00+01' 'Terminé(e)' "$RR" "'$M'"
+# 6c''. retours faits un samedi et un dimanche DANS la fenêtre (réf lun 14/12) : comptés
+ev DAI-392 '2026-12-12 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-392 '2026-12-13 10:00+01' "$LD" "$RR" "'$M'"
 # 6d. dédoublonnage par auteur : Chetana 09:00 puis Matthieu 09:05 et 09:20 = 2 (le passage de Chetana ne fusionne pas le 09:05)
 ev DAI-320 '2026-12-14 09:00+01' "$LD" "$RR" "'$C'"; ev DAI-320 '2026-12-14 09:05+01' "$LD" "$RR" "'$M'"; ev DAI-320 '2026-12-14 09:20+01' 'To Do' "$RR" "'$M'"
 # 6e. fériés (Noël 25/12/2026 dans board.holiday) : réf lun 28/12 → début 21/12 00:00 ; réf ven 25/12 (férié) → début 18/12 00:00
@@ -61,7 +63,7 @@ ev DAI-341 '2026-12-17 23:50+01' "$LD" "$RR" "'$M'"; ev DAI-341 '2026-12-25 10:0
 ev DAI-350 '2026-12-09 10:00+01' "$LD" "$RR" "'$M'"; ev DAI-350 '2026-12-11 10:00+01' "$LD" "$RR" "'$M'"
 # 7. chaque cas ci-dessus est attendu seul ; le futur n'est pas compté
 ev DAI-110 '2026-12-14 13:00+01' "$LD" "$RR" "'$M'"
-exp "liste complète des alertes à la référence (seuls les cas qui doivent alerter y sont)" "$REF" "DAI-120:2,DAI-230:2,DAI-260:2,DAI-280:2,DAI-310:2,DAI-320:2,DAI-390:2,DAI-391:2"
+exp "liste complète des alertes à la référence (seuls les cas qui doivent alerter y sont)" "$REF" "DAI-120:2,DAI-230:2,DAI-260:2,DAI-280:2,DAI-310:2,DAI-320:2,DAI-390:2,DAI-391:2,DAI-392:2"
 # 8. cas isolés, plus précis que la liste globale
 n() { q "select coalesce(max(n),0) from board.alertes_retours('$REF') where ticket_key='$1'"; }
 chk() { if [ "$2" = "$3" ]; then echo "OK   $1"; else echo "FAIL $1 (attendu '$3', reçu '$2')"; FAIL=1; fi; }
@@ -96,6 +98,7 @@ chk "DAI-313 : Done→RR 09:00 puis To Do→RR 09:05 du même auteur = 1 retour 
 chk "DAI-390 : LD→RR + Terminé→RR de Matthieu = 2, alerte" "$(n DAI-390)" "2"
 chk "DAI-391 : LD→RR + Terminé(e)→RR de Matthieu = 2, alerte" "$(n DAI-391)" "2"
 chk "DAI-320 : Chetana 09:00, Matthieu 09:05 et 09:20 = 2 (le passage de Chetana ne fusionne pas)" "$(n DAI-320)" "2"
+chk "DAI-392 : retour un samedi + un dimanche de la fenêtre = 2, alerte (le week-end dans la fenêtre compte)" "$(n DAI-392)" "2"
 nr() { q "select coalesce(max(n),0) from board.alertes_retours('$1') where ticket_key='$2'"; }
 chk "férié : réf lun 28/12, retour à 00:10 le 21/12 (début) + 28/12 = 2" "$(nr '2026-12-28 12:00+01' DAI-330)" "2"
 chk "férié : réf lun 28/12, retour à 23:50 le 20/12 (veille du début) = dehors, 0" "$(nr '2026-12-28 12:00+01' DAI-331)" "0"
@@ -132,6 +135,9 @@ chk "CHECK author : 'a b' refusé" "$(auth "'a b'" 1)" "1"
 chk "CHECK author : 'é' refusé" "$(auth "'é'" 2)" "1"
 chk "CHECK author : 81 caractères refusé" "$(auth "'$(printf 'a%.0s' $(seq 81))'" 3)" "1"
 chk "CHECK author : retour à la ligne refusé" "$(auth "E'abc\\n'" 4)" "1"
+chk "CHECK author : chaîne vide refusée" "$(auth "''" 6)" "1"
+chk "CHECK author : 'a.b' refusé" "$(auth "'a.b'" 7)" "1"
+chk "CHECK author : 'a@b' refusé" "$(auth "'a@b'" 8)" "1"
 chk "CHECK author : 80 caractères accepté" "$(auth "'$(printf 'a%.0s' $(seq 80))'" 5)" "0"
 chk "CHECK author : accountId accepté" "$(auth "'712020:5bc3cd2a-59bd-4fda-80e2-977d408b9f58'" 6)" "0"
 # 11d. v_alerts = alertes_retours(now()) avec des événements relatifs à now()
