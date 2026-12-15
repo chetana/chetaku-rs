@@ -1,7 +1,9 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
-//! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures` et `GET /board/week-metrics`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures`, `GET /board/week-metrics`
+//! et `GET /board/conso`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 //! Les deux compteurs acceptent `?scope=me|team` (défaut `me`, voir `Scope`) et renvoient le scope servi.
+//! Conso : agrégats quotidiens par famille (migration 0004), écrit = entrée hors cache_read + sortie.
 
 use axum::{
     extract::{DefaultBodyLimit, Query, State},
@@ -26,6 +28,14 @@ use crate::routes::runs::token_ok;
 pub const MAX_BODY: usize = 1024 * 1024;
 const MAX_ROWS: usize = 5000;
 const MAX_CLOSURES_PER_DAY: i32 = 1_000_000;
+/// Bornes conso (migration 0004) : très larges devant les volumes observés (~180 M écrit/jour, ~30 k appels),
+/// elles refusent les valeurs absurdes sans jamais gêner une mesure réelle.
+const MAX_CONSO_TOKENS: i64 = 1_000_000_000_000;
+const MAX_CONSO_CALLS: i64 = 10_000_000;
+const MAX_CONSO_SESSIONS: i64 = 1_000_000;
+/// Familles admises dans `conso_days` : répartition par modèle, `total` (ligne de totaux du collecteur, sessions
+/// distinctes tous modèles) et `opencode` (réservé : sessions workers OpenCode si mesurées un jour proprement).
+const CONSO_FAMILIES: [&str; 5] = ["sonnet", "haiku", "autre", "opencode", "total"];
 const CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Scope personnel (migration 0003) : les compteurs « me » ne comptent que ses MR et ses tickets.
@@ -73,6 +83,7 @@ fn router_with(state: BoardState) -> Router<PgPool> {
         .route("/board/week", get(week))
         .route("/board/thread-closures", get(thread_closures))
         .route("/board/week-metrics", get(week_metrics))
+        .route("/board/conso", get(conso))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -138,6 +149,8 @@ pub struct Payload {
     thread_closures: Vec<RawThreadClosure>,
     #[serde(default)]
     thread_opens: Vec<RawThreadOpen>,
+    #[serde(default)]
+    conso_days: Vec<RawConsoDay>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -261,6 +274,20 @@ struct RawThreadOpen {
     author: String,
 }
 
+/// Agrégat quotidien de consommation par famille (migration 0004). Le collecteur envoie les valeurs absolues
+/// du jour courant (ligne par famille présente + ligne `total`) ; l'ingest écrase, il n'additionne jamais.
+/// `written_tokens` = entrée hors cache_read (input + cache_creation) + sortie ; aucun contenu ne transite.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawConsoDay {
+    day: NaiveDate,
+    family: String,
+    written_tokens: i64,
+    output_tokens: i64,
+    calls: i32,
+    sessions: i32,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawDecision {
@@ -311,8 +338,8 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             return err("error_class invalide (a-z _, ≤ 24)");
         }
     }
-    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len();
-    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len()].iter().any(|n| *n > MAX_ROWS) {
+    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len() + p.conso_days.len();
+    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len(), p.conso_days.len()].iter().any(|n| *n > MAX_ROWS) {
         return Err(format!("trop de lignes (≤ {MAX_ROWS} par liste)"));
     }
     for e in &mut p.epics {
@@ -415,10 +442,28 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             }
         }
     }
+    {
+        // Conso : famille fermée, compteurs bornés, doublon (jour, famille) refusé (la PK le porterait en 500 sinon).
+        let mut seen = std::collections::HashSet::new();
+        for c in &p.conso_days {
+            if !CONSO_FAMILIES.contains(&c.family.as_str()) {
+                return err("conso invalide (famille sonnet, haiku, autre, opencode ou total)");
+            }
+            if !(0..=MAX_CONSO_TOKENS).contains(&c.written_tokens) || !(0..=MAX_CONSO_TOKENS).contains(&c.output_tokens) {
+                return err("conso invalide (tokens hors bornes)");
+            }
+            if !(0..=MAX_CONSO_CALLS).contains(&i64::from(c.calls)) || !(0..=MAX_CONSO_SESSIONS).contains(&i64::from(c.sessions)) {
+                return err("conso invalide (calls ou sessions hors bornes)");
+            }
+            if !seen.insert((c.day, c.family.clone())) {
+                return err("conso invalide (jour et famille en double)");
+            }
+        }
+    }
     let rows = json!({
         "epics": p.epics, "tickets": p.tickets, "events": p.ticket_events, "days": p.epic_days,
         "mrs": p.mrs, "items": p.items, "decisions": p.decisions, "thread_closures": p.thread_closures,
-        "thread_opens": p.thread_opens,
+        "thread_opens": p.thread_opens, "conso_days": p.conso_days,
     });
     Ok(Clean { payload: p, rows, total })
 }
@@ -495,6 +540,13 @@ const SQL_THREAD_OPENS: &str = "INSERT INTO board.thread_closure_day (day, closu
     SELECT day, 0, opens, COALESCE(author, ''), now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, opens int, author text)
     ON CONFLICT (day, author) DO UPDATE SET opens = EXCLUDED.opens, updated_at = now()";
 
+// Agrégat conso par (jour, famille), valeur absolue du jour envoyée par le collecteur : écrase, n'additionne jamais.
+const SQL_CONSO: &str = "INSERT INTO board.conso_day (day, family, written_tokens, output_tokens, calls, sessions, updated_at)
+    SELECT day, family, written_tokens, output_tokens, calls, sessions, now()
+    FROM jsonb_to_recordset($1::jsonb) AS x(day date, family text, written_tokens bigint, output_tokens bigint, calls int, sessions int)
+    ON CONFLICT (day, family) DO UPDATE SET written_tokens = EXCLUDED.written_tokens, output_tokens = EXCLUDED.output_tokens,
+        calls = EXCLUDED.calls, sessions = EXCLUDED.sessions, updated_at = now()";
+
 // last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
 const SQL_SOURCE: &str = "INSERT INTO board.source_state (source, status, last_ok_at, last_attempt_at, data_as_of, error_class, every_seconds, rows_written)
     VALUES ($1, $2, CASE WHEN $2 = 'ok' THEN now() END, now(), $3, $4, $5, $6)
@@ -526,6 +578,7 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
     sqlx::query(SQL_DECISIONS).bind(&c.rows["decisions"]).execute(&mut *tx).await?;
     sqlx::query(SQL_THREAD_CLOSURES).bind(&c.rows["thread_closures"]).execute(&mut *tx).await?;
     sqlx::query(SQL_THREAD_OPENS).bind(&c.rows["thread_opens"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_CONSO).bind(&c.rows["conso_days"]).execute(&mut *tx).await?;
     sqlx::query(SQL_SOURCE)
         .bind(&p.source).bind(&p.status).bind(p.data_as_of).bind(&p.error_class).bind(p.every_seconds).bind(c.total as i32)
         .execute(&mut *tx).await?;
@@ -982,6 +1035,148 @@ async fn week_metrics(State(s): State<BoardState>, headers: HeaderMap, Query(par
     Ok(Json(with_server_time(assemble_week_metrics(today, &fermes, &merged, &livre, &retours, scope))))
 }
 
+// ── consommation quotidienne (section Conso de la page Semaine) ────────────────
+// Endpoint séparé de /board/week (même garde JWT) : si la table conso_day n'existe pas
+// encore (migration 0004 non jouée) ou si la route n'est pas déployée, la section Conso
+// s'affiche en « indisponible » sans casser la page — comme les compteurs ci-dessus.
+// Définitions (collecteur, migration 0004) : écrit = entrée hors cache_read
+// (input_tokens + cache_creation_input_tokens) + output_tokens ; sessions = fichiers
+// jsonl avec usage ce jour-là. Fenêtre calendaire (week-end inclus, contrairement aux
+// 5 jours ouvrés de /board/week) : `?days=N` = N derniers jours finissant aujourd'hui
+// (Paris), borné 1..60 ; sans paramètre exploitable = semaine en cours (lundi → aujourd'hui)
+// prolongée aux jours précédents disponibles en base, 60 jours maximum en arrière.
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ConsoRow {
+    pub day: NaiveDate,
+    pub family: String,
+    pub written_tokens: i64,
+    pub output_tokens: i64,
+    pub calls: i32,
+    pub sessions: i32,
+}
+
+/// Lundi de la semaine de `today` (Paris, côté appelant).
+pub fn monday_of(today: NaiveDate) -> NaiveDate {
+    today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64)
+}
+
+/// `?days=N` exploitable seulement si numérique : alors borné 1..60. Absent ou non numérique → None
+/// (mode par défaut du handler : semaine en cours + précédents disponibles). Jamais de 400 ici.
+pub fn clamp_conso_days(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|s| s.parse::<i64>().ok()).map(|n| n.clamp(1, 60))
+}
+
+#[derive(Debug, Deserialize)]
+struct ConsoParams {
+    #[serde(default)]
+    days: Option<String>,
+}
+
+fn conso_family_json(written: i64, output: i64, calls: i32, sessions: i32) -> Value {
+    json!({ "written_tokens": written, "output_tokens": output, "calls": calls, "sessions": sessions })
+}
+
+pub fn assemble_conso(today: NaiveDate, start: NaiveDate, rows: &[ConsoRow]) -> Value {
+    use std::collections::BTreeMap;
+    let start = if start > today { today } else { start };
+    let monday = monday_of(today);
+    let by: BTreeMap<(NaiveDate, String), &ConsoRow> = rows.iter().map(|r| ((r.day, r.family.clone()), r)).collect();
+    let fam = |d: NaiveDate, f: &str| by.get(&(d, f.to_string())).copied();
+    // Totaux d'une sélection de jours : écrit/sortie/appels/sessions du jour (ligne `total` si présente,
+    // sinon somme sonnet+haiku+autre) et écrit par famille. La ligne `opencode` ne nourrit jamais ces totaux :
+    // ses sessions ont leur propre champ, ses tokens éventuels sont hors périmètre Claude.
+    let mut tot = [0i64; 4]; // écrit, sortie, appels, sessions
+    let mut tot_fam = [0i64; 3]; // écrit sonnet, haiku, autre
+    let mut wk = [0i64; 4];
+    let mut wk_fam = [0i64; 3];
+    let mut days: Vec<Value> = Vec::new();
+    let mut d = start;
+    while d <= today {
+        let (s, h, a) = (fam(d, "sonnet"), fam(d, "haiku"), fam(d, "autre"));
+        let total_row = fam(d, "total");
+        let measured = total_row.is_some() || s.is_some() || h.is_some() || a.is_some();
+        let (sw, so, sc, ss) = s.map(|r| (r.written_tokens, r.output_tokens, r.calls, r.sessions)).unwrap_or((0, 0, 0, 0));
+        let (hw, ho, hc, hs) = h.map(|r| (r.written_tokens, r.output_tokens, r.calls, r.sessions)).unwrap_or((0, 0, 0, 0));
+        let (aw, ao, ac, as_) = a.map(|r| (r.written_tokens, r.output_tokens, r.calls, r.sessions)).unwrap_or((0, 0, 0, 0));
+        let (written, output, calls, sessions) = match total_row {
+            // Sessions = fichiers distincts tous modèles (ligne `total`) : sommer les sessions par famille
+            // double-compterait les fichiers ayant utilisé plusieurs modèles dans la journée.
+            Some(t) => (t.written_tokens, t.output_tokens, i64::from(t.calls), i64::from(t.sessions)),
+            None => (sw + hw + aw, so + ho + ao, i64::from(sc) + i64::from(hc) + i64::from(ac), i64::from(ss) + i64::from(hs) + i64::from(as_)),
+        };
+        let denom = sw + hw + aw;
+        let haiku_share = if measured && denom > 0 { Some(hw as f64 / denom as f64) } else { None };
+        tot[0] += written; tot[1] += output; tot[2] += calls; tot[3] += sessions;
+        tot_fam[0] += sw; tot_fam[1] += hw; tot_fam[2] += aw;
+        if d >= monday {
+            wk[0] += written; wk[1] += output; wk[2] += calls; wk[3] += sessions;
+            wk_fam[0] += sw; wk_fam[1] += hw; wk_fam[2] += aw;
+        }
+        days.push(json!({
+            "day": d.to_string(),
+            "date": d.to_string(),
+            "label": format!("{} {:02}/{:02}", JOURS[d.weekday().num_days_from_monday() as usize], d.day(), d.month()),
+            "measured": measured,
+            "written_tokens": written,
+            "output_tokens": output,
+            "calls": calls,
+            "sessions": sessions,
+            "families": {
+                "sonnet": conso_family_json(sw, so, sc, ss),
+                "haiku": conso_family_json(hw, ho, hc, hs),
+                "autre": conso_family_json(aw, ao, ac, as_),
+            },
+            "opencode_sessions": fam(d, "opencode").map(|r| r.sessions),
+            "haiku_share": haiku_share,
+        }));
+        d = d.succ_opt().unwrap_or(d);
+        if d == start {
+            break; // succ_opt a échoué (date extrême) : pas de boucle infinie
+        }
+    }
+    let totals = |t: &[i64; 4], tf: &[i64; 3]| {
+        let denom: i64 = tf.iter().sum();
+        json!({
+            "written_tokens": t[0], "output_tokens": t[1], "calls": t[2], "sessions": t[3],
+            "sonnet_written": tf[0], "haiku_written": tf[1], "autre_written": tf[2],
+            "haiku_share": if denom > 0 { Some(tf[1] as f64 / denom as f64) } else { None },
+        })
+    };
+    json!({
+        "schema_version": 1,
+        "start": start.to_string(),
+        "end": today.to_string(),
+        "window_days": days.len(),
+        "days": days,
+        "totals": totals(&tot, &tot_fam),
+        "week_totals": totals(&wk, &wk_fam),
+    })
+}
+
+const SQL_CONSO_DAY: &str = "SELECT day, family, written_tokens, output_tokens, calls, sessions
+    FROM board.conso_day WHERE day >= $1 AND day <= $2 ORDER BY day, family";
+const SQL_CONSO_MIN_DAY: &str = "SELECT min(day) FROM board.conso_day WHERE day <= $1";
+
+async fn conso(State(s): State<BoardState>, headers: HeaderMap, Query(params): Query<ConsoParams>) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    let today = Utc::now().with_timezone(&Paris).date_naive();
+    let start = match clamp_conso_days(params.days.as_deref()) {
+        Some(n) => today - chrono::Duration::days(n - 1),
+        None => {
+            // Semaine en cours prolongée aux précédents disponibles, 60 jours maximum en arrière.
+            let monday = monday_of(today);
+            let (min_day,): (Option<NaiveDate>,) = sqlx::query_as(SQL_CONSO_MIN_DAY).bind(today).fetch_one(pool).await?;
+            let earliest = min_day.filter(|x| *x <= monday).unwrap_or(monday);
+            let floor = today - chrono::Duration::days(59);
+            if earliest < floor { floor } else { earliest }
+        }
+    };
+    let rows: Vec<ConsoRow> = sqlx::query_as(SQL_CONSO_DAY).bind(start).bind(today).fetch_all(pool).await?;
+    Ok(Json(with_server_time(assemble_conso(today, start, &rows))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,6 +1420,133 @@ mod tests {
         assert!(SQL_THREAD_CLOSURES.contains("ON CONFLICT (day, author)"));
         assert!(SQL_THREAD_OPENS.contains("ON CONFLICT (day, author)"));
         assert!(SQL_MRS.contains("author") && SQL_TICKETS.contains("assignee"));
+    }
+
+    // ── consommation quotidienne (migration 0004) ──
+
+    fn crow(day: &str, family: &str, written: i64, output: i64, calls: i32, sessions: i32) -> ConsoRow {
+        ConsoRow { day: d(day), family: family.into(), written_tokens: written, output_tokens: output, calls, sessions }
+    }
+
+    #[test]
+    fn conso_accepte_absent_ou_present_et_compte_dans_total() {
+        // Rétrocompatibilité : payload sans conso_days accepté tel quel (autres collecteurs).
+        assert_eq!(validate(&base(json!({}))).unwrap().total, 0);
+        let c = validate(&base(json!({
+            "conso_days": [
+                { "day": "2026-12-15", "family": "sonnet", "written_tokens": 72700000, "output_tokens": 9400000, "calls": 11805, "sessions": 223 },
+                { "day": "2026-12-15", "family": "haiku", "written_tokens": 49400000, "output_tokens": 5700000, "calls": 4065, "sessions": 134 },
+                { "day": "2026-12-15", "family": "total", "written_tokens": 122100000, "output_tokens": 15100000, "calls": 15870, "sessions": 356 },
+            ],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 3);
+        assert_eq!(c.rows["conso_days"][0]["family"], "sonnet");
+    }
+
+    #[test]
+    fn conso_refuse_famille_inconnue_negatifs_doublon_et_champ_en_trop() {
+        let one = |v: Value| validate(&base(json!({ "conso_days": [v] }))).is_err();
+        assert!(one(json!({ "day": "2026-12-15", "family": "gpt", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 })));
+        assert!(one(json!({ "day": "2026-12-15", "family": "Sonnet", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 })));
+        assert!(one(json!({ "day": "2026-12-15", "family": "sonnet", "written_tokens": -1, "output_tokens": 1, "calls": 1, "sessions": 1 })));
+        assert!(one(json!({ "day": "2026-12-15", "family": "sonnet", "written_tokens": 1, "output_tokens": 1, "calls": -1, "sessions": 1 })));
+        assert!(one(json!({ "day": "2026-12-15", "family": "sonnet", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1, "note": "texte libre" })));
+        assert!(one(json!({ "day": "2026-12-15", "family": "sonnet", "written_tokens": 1_000_000_000_001_i64, "output_tokens": 1, "calls": 1, "sessions": 1 })));
+        assert!(validate(&base(json!({
+            "conso_days": [
+                { "day": "2026-12-15", "family": "sonnet", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 },
+                { "day": "2026-12-15", "family": "sonnet", "written_tokens": 2, "output_tokens": 2, "calls": 2, "sessions": 2 },
+            ],
+        })))
+        .is_err());
+        // Même jour, famille différente : accepté.
+        assert!(validate(&base(json!({
+            "conso_days": [
+                { "day": "2026-12-15", "family": "sonnet", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 },
+                { "day": "2026-12-15", "family": "haiku", "written_tokens": 2, "output_tokens": 2, "calls": 2, "sessions": 2 },
+            ],
+        })))
+        .is_ok());
+    }
+
+    #[test]
+    fn conso_fenetre_days_defaut_semaine_et_bornes() {
+        assert_eq!(clamp_conso_days(None), None);
+        assert_eq!(clamp_conso_days(Some("7")), Some(7));
+        assert_eq!(clamp_conso_days(Some("0")), Some(1));
+        assert_eq!(clamp_conso_days(Some("61")), Some(60));
+        assert_eq!(clamp_conso_days(Some("-3")), Some(1));
+        // Non numérique : mode par défaut (semaine + précédents), jamais d'erreur.
+        assert_eq!(clamp_conso_days(Some("abc")), None);
+        assert_eq!(clamp_conso_days(Some("")), None);
+        // mardi 15/12/2026 : lundi = 14/12
+        assert_eq!(monday_of(d("2026-12-15")), d("2026-12-14"));
+        assert_eq!(monday_of(d("2026-12-13")), d("2026-12-07")); // dimanche → lundi précédent
+        assert!(SQL_CONSO.contains("ON CONFLICT (day, family)"));
+        assert!(SQL_CONSO_DAY.contains("board.conso_day"));
+    }
+
+    #[test]
+    fn conso_assemble_zero_rempli_totaux_semaine_et_part_haiku() {
+        // Fenêtre sam. 12 → mar. 15 (week-end inclus, contrairement aux compteurs 5 jours ouvrés).
+        let rows = vec![
+            crow("2026-12-12", "sonnet", 75, 10, 5, 3),
+            crow("2026-12-12", "haiku", 25, 5, 2, 2),
+            crow("2026-12-12", "total", 100, 15, 7, 4), // sessions distinctes (3 + 2 = 5 surcompterait)
+            crow("2026-12-15", "sonnet", 60, 6, 4, 2),
+            crow("2026-12-15", "haiku", 40, 4, 3, 2),
+            crow("2026-12-15", "opencode", 0, 0, 0, 11),
+        ];
+        let v = assemble_conso(d("2026-12-15"), d("2026-12-12"), &rows);
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 4);
+        // Samedi mesuré : sessions depuis la ligne total, part Haiku 25/100, OpenCode absent → null.
+        assert_eq!(days[0]["day"], "2026-12-12");
+        assert_eq!(days[0]["measured"], true);
+        assert_eq!(days[0]["sessions"], 4);
+        assert_eq!(days[0]["written_tokens"], 100);
+        assert_eq!(days[0]["haiku_share"], 0.25);
+        assert_eq!(days[0]["opencode_sessions"], Value::Null);
+        assert_eq!(days[0]["families"]["sonnet"]["sessions"], 3);
+        // Dimanche sans aucune ligne : non mesuré, zéros, part Haiku null.
+        assert_eq!(days[1]["measured"], false);
+        assert_eq!(days[1]["written_tokens"], 0);
+        assert_eq!(days[1]["haiku_share"], Value::Null);
+        // Mardi sans ligne total : totaux = somme des familles (100 écrit, 4 sessions ventilées).
+        assert_eq!(days[3]["written_tokens"], 100);
+        assert_eq!(days[3]["sessions"], 4);
+        assert_eq!(days[3]["opencode_sessions"], 11);
+        assert_eq!(days[3]["haiku_share"], 0.4);
+        // Totaux fenêtre (sam. → mar.) et semaine (lun. → mar. seulement).
+        assert_eq!(v["totals"]["written_tokens"], 200);
+        assert_eq!(v["totals"]["haiku_written"], 65);
+        assert_eq!(v["totals"]["haiku_share"], 0.325);
+        assert_eq!(v["week_totals"]["written_tokens"], 100);
+        assert_eq!(v["week_totals"]["haiku_share"], 0.4);
+        assert_eq!(v["window_days"], 4);
+        assert_eq!(v["start"], "2026-12-12");
+    }
+
+    #[test]
+    fn conso_opencode_ne_nourrit_pas_les_totaux_claude() {
+        // Une ligne opencode seule : jour non mesuré côté Claude, sessions OpenCode quand même exposées,
+        // et ses tokens éventuels n'entrent ni dans written ni dans la part Haiku.
+        let rows = vec![
+            crow("2026-12-15", "opencode", 999, 888, 42, 13),
+            crow("2026-12-15", "haiku", 50, 5, 2, 1),
+        ];
+        let v = assemble_conso(d("2026-12-15"), d("2026-12-15"), &rows);
+        let day = &v["days"][0];
+        assert_eq!(day["measured"], true); // haiku présent
+        assert_eq!(day["written_tokens"], 50);
+        assert_eq!(day["haiku_share"], 1.0);
+        assert_eq!(day["opencode_sessions"], 13);
+        let v2 = assemble_conso(d("2026-12-15"), d("2026-12-15"), &[crow("2026-12-15", "opencode", 0, 0, 0, 3)]);
+        assert_eq!(v2["days"][0]["measured"], false);
+        assert_eq!(v2["days"][0]["opencode_sessions"], 3);
+        assert_eq!(v2["totals"]["written_tokens"], 0);
+        assert_eq!(v2["totals"]["haiku_share"], Value::Null);
     }
 
     // ── page Semaine ──

@@ -46,6 +46,19 @@ ok "0003 down : colonnes retirées, jour sommé (3 + 2)" "$(psql -d board_down_t
 psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0002_thread_closure_day.down.sql" >/dev/null 2>&1
 ok "0002 down : table retirée" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='thread_closure_day'")" "0"
 ok "0002 down laisse le schéma board" "$(psql -d board_down_test -tAc "select count(*) from pg_namespace where nspname='board'")" "1"
+# 0004 conso : table créée, upsert (jour, famille) écrase les valeurs absolues, rejeu sans effet, down propre.
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0004_conso.sql" >/dev/null 2>&1
+ok "0004 up : conso_day présent" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='conso_day'")" "1"
+psql -d board_down_test -q -c "insert into board.conso_day(day,family,written_tokens,output_tokens,calls,sessions) values ('2026-12-15','sonnet',72700000,9400000,11805,223),('2026-12-15','haiku',49400000,5700000,4065,134),('2026-12-15','total',122100000,15100000,15870,356) on conflict (day,family) do update set written_tokens=excluded.written_tokens, output_tokens=excluded.output_tokens, calls=excluded.calls, sessions=excluded.sessions" -c "insert into board.conso_day(day,family,written_tokens,output_tokens,calls,sessions) values ('2026-12-15','sonnet',100,10,2,1) on conflict (day,family) do update set written_tokens=excluded.written_tokens, output_tokens=excluded.output_tokens, calls=excluded.calls, sessions=excluded.sessions" >/dev/null
+ok "0004 upsert écrase la famille (jamais additionne)" "$(psql -d board_down_test -tAc "select written_tokens||':'||sessions from board.conso_day where day='2026-12-15' and family='sonnet'")" "100:1"
+ok "0004 ventilation : 3 familles coexistent, total distinct conservé" "$(psql -d board_down_test -tAc "select count(*)||':'||sum(written_tokens) from board.conso_day where day='2026-12-15'")" "3:171500100"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0004_conso.sql" >/dev/null 2>&1
+ok "0004 rejeu : idempotent, lignes intactes" "$(psql -d board_down_test -tAc "select count(*)||':'||sum(written_tokens) from board.conso_day where day='2026-12-15'")" "3:171500100"
+ok "0004 CHECK famille" "$(psql -d board_down_test -tAc "insert into board.conso_day(day,family,written_tokens,output_tokens,calls,sessions) values ('2026-12-15','gpt',1,1,1,1)" 2>&1 | head -1 | grep -qi check && echo rejete || echo accepte)" "rejete"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0004_conso.down.sql" >/dev/null 2>&1
+ok "0004 down : table retirée" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='conso_day'")" "0"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0004_conso.down.sql" >/dev/null 2>&1
+ok "0004 down rejeu : sans effet" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='conso_day'")" "0"
 psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0001_board.down.sql" >/dev/null 2>&1
 ok "down retire board" "$(psql -d board_down_test -tAc "select count(*) from pg_namespace where nspname='board'")" "0"
 ok "down laisse public intact" "$(psql -d board_down_test -tAc "select count(*) from public.sentinelle")" "0"

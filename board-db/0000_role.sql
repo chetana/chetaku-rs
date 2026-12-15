@@ -12,7 +12,7 @@ ALTER ROLE board_app SET statement_timeout = '8s';
 DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO board_app', current_database()); END $$;
 GRANT USAGE ON SCHEMA board TO board_app;
 GRANT SELECT ON ALL TABLES IN SCHEMA board TO board_app;
-GRANT INSERT, UPDATE ON board.source_state, board.epic, board.ticket, board.epic_day, board.item, board.thread_closure_day TO board_app;
+GRANT INSERT, UPDATE ON board.source_state, board.epic, board.ticket, board.epic_day, board.item, board.thread_closure_day, board.conso_day TO board_app;
 GRANT INSERT ON board.collector_run, board.ticket_status_event, board.mr_state, board.decision, board.holiday TO board_app;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA board TO board_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA board TO board_app;
