@@ -3,8 +3,13 @@
 # Usage : PGHOST=127.0.0.1 PGPORT=55442 PGUSER=postgres PGPASSWORD=t ./test-alerte-retours.sh        (jamais la prod)
 #         SQL_DIR=/chemin/copie-mutee ./test-alerte-retours.sh                                       (rejeu d'une mutation)
 set -u
-HERE="$(cd "$(dirname "$0")" && pwd)"; SQL="${SQL_DIR:-$HERE}"; DB=board_alerte_test; FAIL=0
+HERE="$(cd "$(dirname "$0")" && pwd)"; SRC="${SQL_DIR:-$HERE}"; DB=board_alerte_test_$$; DB2=board_alerte_down_$$; APP=board_app_$$; NOGRANT=board_nogrant_$$; FAIL=0
 case "${PGHOST:-}" in 127.0.0.1|localhost) ;; *) echo "refus : PGHOST doit être local"; exit 2;; esac
+# Hermétique : bases et rôles à noms uniques (PID), SQL copié dans un dossier temporaire avec le rôle renommé ; tout est supprimé à la sortie, même sur échec.
+SQL="$(mktemp -d)"
+for f in "$SRC"/*.sql; do sed "s/board_app/$APP/g" "$f" > "$SQL/$(basename "$f")"; done
+cleanup() { psql -d postgres -qc "drop database if exists $DB" -c "drop database if exists $DB2" -c "drop role if exists $APP" -c "drop role if exists $NOGRANT" >/dev/null 2>&1; rm -rf "$SQL"; }
+trap cleanup EXIT
 M=622f32ff6a682400696f866a; C=615d6168a707100069a57c89; K=712020:5bc3cd2a-59bd-4fda-80e2-977d408b9f58; T=712020:586c3f0a-5d0c-4a06-be0b-a1323efc0fea
 psql -d postgres -qc "drop database if exists $DB" -c "create database $DB" >/dev/null
 P() { psql -d $DB -q -v ON_ERROR_STOP=1 "$@" >/dev/null; }
@@ -146,12 +151,43 @@ chk "v_alerts aller_retour liste DAI-380 (événements à now()-2 h et now()-1 h
 chk "v_alerts = alertes_retours(now()) avec données récentes" "$(q "select (select count(*) from board.v_alerts where kind='aller_retour') - (select count(*) from board.alertes_retours(now()))")" "0"
 # 11e. droits du rôle : UPDATE(author) seulement
 P -f "$SQL/0000_role.sql"; P -f "$SQL/0002_alerte_retours.sql"
-chk "board_app : UPDATE (author) accordé" "$(q "select has_column_privilege('board_app','board.ticket_status_event','author','UPDATE')")" "t"
-chk "board_app : UPDATE (to_status) refusé" "$(q "select has_column_privilege('board_app','board.ticket_status_event','to_status','UPDATE')")" "f"
-chk "SET ROLE board_app : UPDATE author passe" "$(q "set role board_app; update board.ticket_status_event set author=author where ticket_key='DAI-110'; select 'ok'" | tail -1)" "ok"
-chk "SET ROLE board_app : UPDATE to_status refusé" "$(q "set role board_app; update board.ticket_status_event set to_status=to_status where ticket_key='DAI-110'" | grep -c 'permission denied')" "1"
+chk "rôle applicatif : UPDATE (author) accordé" "$(q "select has_column_privilege('$APP','board.ticket_status_event','author','UPDATE')")" "t"
+chk "rôle applicatif : UPDATE (to_status) refusé" "$(q "select has_column_privilege('$APP','board.ticket_status_event','to_status','UPDATE')")" "f"
+chk "SET ROLE $APP : UPDATE author passe" "$(q "set role $APP; update board.ticket_status_event set author=author where ticket_key='DAI-110'; select 'ok'" | tail -1)" "ok"
+chk "SET ROLE $APP : UPDATE to_status refusé" "$(q "set role $APP; update board.ticket_status_event set to_status=to_status where ticket_key='DAI-110'" | grep -c 'permission denied')" "1"
+# 11f. suite 5 : jour de Paris, fériés 2027, dédoublonnage avant fenêtre, 3+ retours, retard de la vue, droits
+pdeb() { q "select to_char(board.retour_debut('$1') at time zone 'Europe/Paris','YYYY-MM-DD HH24:MI')"; }
+chk "jour de Paris : réf 23:30 UTC le 13/12 (= 00:30 Paris le 14/12), début = mar 08/12 00:00 Paris (pas le jour UTC)" "$(pdeb '2026-12-13 23:30+00')" "2026-12-08 00:00"
+chk "jour de Paris, été : réf 22:30 UTC le 08/07/2027 (= 00:30 Paris le 09/07), début = lun 05/07 00:00 Paris" "$(pdeb '2027-07-08 22:30+00')" "2027-07-05 00:00"
+chk "férié 2027 : réf ven 02/04 (lundi de Pâques 29/03 sauté), début = ven 26/03 00:00" "$(pdeb '2027-04-02 12:00+02')" "2027-03-26 00:00"
+chk "férié 2027 : réf mar 30/03 (lundi de Pâques 29/03 sauté), début = mar 23/03 00:00" "$(pdeb '2027-03-30 12:00+02')" "2027-03-23 00:00"
+chk "férié 2027 : réf ven 07/05 (Ascension jeu 06/05 sauté), début = ven 30/04 00:00" "$(pdeb '2027-05-07 12:00+02')" "2027-04-30 00:00"
+chk "férié 2027 : réf mar 18/05 (lundi de Pentecôte 17/05 sauté), début = mar 11/05 00:00" "$(pdeb '2027-05-18 12:00+02')" "2027-05-11 00:00"
+for k in 400 401 402 403 404 405 406 407 408; do tk DAI-$k; done
+bound DAI-400 '2027-05-07 12:00+02' '2027-04-30 00:10+02' '2027-05-07 10:00+02' 2 "réf 07/05/2027 : retour 30/04 00:10 (début) compté, Ascension sautée"
+bound DAI-401 '2027-05-07 12:00+02' '2027-04-29 23:50+02' '2027-05-07 10:00+02' 0 "réf 07/05/2027 : retour 29/04 23:50 = dehors"
+# dédoublonnage calculé AVANT la fenêtre : 23:58 la veille du début + 00:03 (5 min plus tard, dans la fenêtre) = même retour, donc 1 seul dans la fenêtre avec celui du 10/12
+ev DAI-402 '2026-12-07 23:58+01' "$LD" "$RR" "'$M'"; ev DAI-402 '2026-12-08 00:03+01' "$LD" "$RR" "'$M'"; ev DAI-402 '2026-12-10 10:00+01' "$LD" "$RR" "'$M'"
+chk "dédoublonnage avant fenêtre : 23:58 (dehors) + 00:03 (doublon) + 10/12 = 1 seul retour dans la fenêtre, 0 alerte" "$(n DAI-402)" "0"
+# 3 et 4 retours : le nombre est celui des retours, le seuil est « au moins »
+for d in 08 09 10; do ev DAI-403 "2026-12-$d 10:00+01" "$LD" "$RR" "'$M'"; done
+for d in 08 09 10 11; do ev DAI-404 "2026-12-$d 10:00+01" "$LD" "$RR" "'$M'"; done
+chk "3 retours = n 3 (alerte au-dessus du seuil)" "$(n DAI-403)" "3"
+chk "4 retours = n 4" "$(n DAI-404)" "4"
+# la vue lit la référence now() exactement : un retour il y a 10 min compte (now() - 30 min l'exclurait)
+ev DAI-405 "$(q "select (now() - interval '3 hours')::text")" "$LD" "$RR" "'$M'"; ev DAI-405 "$(q "select (now() - interval '10 minutes')::text")" "$LD" "$RR" "'$M'"
+chk "v_alerts : retour d'il y a 10 min compté (référence = now(), pas now() - 30 min)" "$(q "select count(*) from board.v_alerts where kind='aller_retour' and ref='DAI-405'")" "1"
+# droits : colonnes immuables, rôle sans droit, fonctions non SECURITY DEFINER
+for c in from_status at ticket_key; do chk "rôle applicatif : UPDATE ($c) refusé" "$(q "select has_column_privilege('$APP','board.ticket_status_event','$c','UPDATE')")" "f"; done
+chk "rôle applicatif : DELETE sur ticket_status_event refusé" "$(q "select has_table_privilege('$APP','board.ticket_status_event','DELETE')")" "f"
+chk "rôle applicatif : lit v_alerts (la vue passe avec ses seuls droits de lecture)" "$(q "set role $APP; select count(*) >= 0 from board.v_alerts" | tail -1)" "t"
+chk "rôle applicatif : exécute alertes_retours" "$(q "set role $APP; select count(*) >= 0 from board.alertes_retours(now())" | tail -1)" "t"
+P -c "create role $NOGRANT nologin"
+chk "rôle sans droit : ne lit pas v_alerts (rien n'est donné à PUBLIC)" "$(q "set role $NOGRANT; select count(*) from board.v_alerts" | grep -c 'permission denied')" "1"
+chk "rôle sans droit : ne lit pas ticket_status_event" "$(q "set role $NOGRANT; select count(*) from board.ticket_status_event" | grep -c 'permission denied')" "1"
+chk "aucune fonction de la règle n'est SECURITY DEFINER (pas d'élévation de droits)" "$(q "select count(*) from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='board' and p.prosecdef")" "0"
 # 12. down.sql : la vue d'avant (0001) est restaurée à l'identique et les fonctions de la règle disparaissent
-DB2=board_alerte_down; psql -d postgres -qc "drop database if exists $DB2" -c "create database $DB2" >/dev/null
+psql -d postgres -qc "drop database if exists $DB2" -c "create database $DB2" >/dev/null
 P2() { psql -d $DB2 -q -v ON_ERROR_STOP=1 "$@" >/dev/null; }
 P2 -f "$SQL/0001_board.sql"; AVANT="$(psql -d $DB2 -tAc "select md5(pg_get_viewdef('board.v_alerts'::regclass))")"
 P2 -f "$SQL/0002_alerte_retours.sql"

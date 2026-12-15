@@ -498,12 +498,21 @@ fn bucket(s: &str) -> &str {
     }
 }
 
-/// 5 derniers jours ouvrés, aujourd'hui inclus s'il l'est, du plus ancien au plus récent (fériés non exclus, comme l'artifact).
+/// Jours fériés sautés par la fenêtre ; MÊME liste que board.holiday (board-db/0001_board.sql), un test le vérifie. À compléter chaque année, comme la table.
+const FERIES: [&str; 12] = [
+    "2026-12-25", "2027-01-01", "2027-03-29", "2027-05-01", "2027-05-08", "2027-05-06", "2027-05-17", "2027-07-14", "2027-08-15", "2027-11-01", "2027-11-11", "2027-12-25",
+];
+
+fn ouvre(d: NaiveDate) -> bool {
+    !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) && !FERIES.iter().any(|f| f.parse::<NaiveDate>().map(|x| x == d).unwrap_or(false))
+}
+
+/// 5 derniers jours ouvrés, aujourd'hui inclus s'il l'est, du plus ancien au plus récent ; week-ends ET jours fériés sautés (comme retour_debut côté SQL et bdays de l'artifact, pour que la semaine affichée et la fenêtre de l'alerte coïncident).
 pub fn week_days(today: NaiveDate) -> Vec<NaiveDate> {
     let mut v = Vec::with_capacity(5);
     let mut d = today;
     while v.len() < 5 {
-        if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        if ouvre(d) {
             v.push(d);
         }
         d = d.pred_opt().unwrap_or(d);
@@ -888,5 +897,41 @@ mod tests {
         assert_eq!(v["days"][0], json!({ "date": "2026-12-08", "label": "mar. 08/12" }));
         assert_eq!(v["days"].as_array().unwrap().len(), 5);
         assert_eq!(v["rows"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn fenetre_saute_les_jours_feries() {
+        // lundi 28/12/2026 : le vendredi 25/12 (Noël) est sauté
+        assert_eq!(week_days(d("2026-12-28")), vec![d("2026-12-21"), d("2026-12-22"), d("2026-12-23"), d("2026-12-24"), d("2026-12-28")]);
+        // mardi 05/01/2027 : le vendredi 01/01 est sauté
+        assert_eq!(week_days(d("2027-01-05")), vec![d("2026-12-29"), d("2026-12-30"), d("2026-12-31"), d("2027-01-04"), d("2027-01-05")]);
+    }
+
+    #[test]
+    fn liste_des_feries_identique_a_la_table_sql() {
+        let sql = include_str!("../../board-db/0001_board.sql");
+        let bloc = &sql[sql.find("INSERT INTO board.holiday").unwrap()..];
+        let bloc = &bloc[..bloc.find(';').unwrap()];
+        let mut sql_days: Vec<&str> = bloc.split('\'').filter(|t| t.len() == 10 && t.as_bytes()[4] == b'-').collect();
+        sql_days.sort();
+        let mut rust_days: Vec<&str> = FERIES.to_vec();
+        rust_days.sort();
+        assert_eq!(rust_days, sql_days);
+    }
+
+    #[tokio::test]
+    async fn cors_accepte_deux_origines_et_refuse_les_autres() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        async fn origine_renvoyee(origin: &str) -> Option<String> {
+            let app = router_with(BoardState { pool: None, ingest_token: None }).with_state(PgPool::connect_lazy("postgres://x@127.0.0.1:1/x").unwrap());
+            let req = Request::builder().uri("/board/epics").header("origin", origin).body(Body::empty()).unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            resp.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string())
+        }
+        assert_eq!(origine_renvoyee("https://job-dashboard.chetana.fr").await.as_deref(), Some("https://job-dashboard.chetana.fr"));
+        assert_eq!(origine_renvoyee("http://localhost:5173").await.as_deref(), Some("http://localhost:5173"));
+        assert_eq!(origine_renvoyee("https://evil.example").await, None);
+        assert_eq!(origine_renvoyee("http://localhost:5174").await, None);
     }
 }
