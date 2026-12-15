@@ -1,6 +1,6 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
-//! Lecture : `GET /board/epics`, `GET /board/week` et `GET /board/thread-closures`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures` et `GET /board/week-metrics`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 
 use axum::{
     extract::{DefaultBodyLimit, Query, State},
@@ -61,6 +61,7 @@ fn router_with(state: BoardState) -> Router<PgPool> {
         .route("/board/epics", get(epics))
         .route("/board/week", get(week))
         .route("/board/thread-closures", get(thread_closures))
+        .route("/board/week-metrics", get(week_metrics))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -124,6 +125,8 @@ pub struct Payload {
     decisions: Vec<RawDecision>,
     #[serde(default)]
     thread_closures: Vec<RawThreadClosure>,
+    #[serde(default)]
+    thread_opens: Vec<RawThreadOpen>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -228,6 +231,15 @@ struct RawThreadClosure {
     closures: i32,
 }
 
+/// Fils résolvables créés ce jour-là (1re note résolvable, voir le collecteur). Même fenêtre
+/// et même upsert par valeur absolue que RawThreadClosure, colonne `opens` de la même table.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawThreadOpen {
+    day: NaiveDate,
+    opens: i32,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawDecision {
@@ -278,8 +290,8 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             return err("error_class invalide (a-z _, ≤ 24)");
         }
     }
-    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len();
-    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len()].iter().any(|n| *n > MAX_ROWS) {
+    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len();
+    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len()].iter().any(|n| *n > MAX_ROWS) {
         return Err(format!("trop de lignes (≤ {MAX_ROWS} par liste)"));
     }
     for e in &mut p.epics {
@@ -357,10 +369,20 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
                 return err("thread_closure invalide (jour en double)");
             }
         }
+        let mut seen = std::collections::HashSet::new();
+        for c in &p.thread_opens {
+            if !(0..=MAX_CLOSURES_PER_DAY).contains(&c.opens) {
+                return err("thread_open invalide (opens hors bornes)");
+            }
+            if !seen.insert(c.day) {
+                return err("thread_open invalide (jour en double)");
+            }
+        }
     }
     let rows = json!({
         "epics": p.epics, "tickets": p.tickets, "events": p.ticket_events, "days": p.epic_days,
         "mrs": p.mrs, "items": p.items, "decisions": p.decisions, "thread_closures": p.thread_closures,
+        "thread_opens": p.thread_opens,
     });
     Ok(Clean { payload: p, rows, total })
 }
@@ -426,6 +448,10 @@ const SQL_THREAD_CLOSURES: &str = "INSERT INTO board.thread_closure_day (day, cl
     SELECT day, closures, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, closures int)
     ON CONFLICT (day) DO UPDATE SET closures = EXCLUDED.closures, updated_at = now()";
 
+const SQL_THREAD_OPENS: &str = "INSERT INTO board.thread_closure_day (day, opens, updated_at)
+    SELECT day, opens, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, opens int)
+    ON CONFLICT (day) DO UPDATE SET opens = EXCLUDED.opens, updated_at = now()";
+
 // last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
 const SQL_SOURCE: &str = "INSERT INTO board.source_state (source, status, last_ok_at, last_attempt_at, data_as_of, error_class, every_seconds, rows_written)
     VALUES ($1, $2, CASE WHEN $2 = 'ok' THEN now() END, now(), $3, $4, $5, $6)
@@ -456,6 +482,7 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
     sqlx::query(SQL_ITEMS).bind(&c.rows["items"]).execute(&mut *tx).await?;
     sqlx::query(SQL_DECISIONS).bind(&c.rows["decisions"]).execute(&mut *tx).await?;
     sqlx::query(SQL_THREAD_CLOSURES).bind(&c.rows["thread_closures"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_THREAD_OPENS).bind(&c.rows["thread_opens"]).execute(&mut *tx).await?;
     sqlx::query(SQL_SOURCE)
         .bind(&p.source).bind(&p.status).bind(p.data_as_of).bind(&p.error_class).bind(p.every_seconds).bind(c.total as i32)
         .execute(&mut *tx).await?;
@@ -757,6 +784,80 @@ async fn thread_closures(
     Ok(Json(with_server_time(assemble_thread_closures(today, &rows, days))))
 }
 
+// ── compteurs quotidiens de la page Semaine ───────────────────────────────────
+// Endpoint séparé de /board/week (même garde JWT) : si la table thread_closure_day
+// n'existe pas encore (migration 0002 non jouée), GET /board/week-metrics échoue seul
+// et la page Semaine reste servie — les compteurs s'affichent alors en « indisponibles ».
+// Par jour ouvré (mêmes 5 jours que /board/week, zéro-remplissage) :
+//   closures      fils entièrement résolus datés au jour de leur dernière mise à jour
+//                 (approximation documentée dans le collecteur) ;
+//   ouverts       fils résolvables créés ce jour-là (1re note résolvable) ;
+//   merged        MR distinctes fusionnées ce jour-là (merged_at, jour de Paris) ;
+//   livre_termine tickets distincts passés en Livré (Dev) ou Terminé (bucket(to_status)) ;
+//   retours       tickets distincts passés en Retour recette.
+
+pub fn assemble_week_metrics(
+    today: NaiveDate,
+    fermes: &[(NaiveDate, i32, i32)],
+    merged: &[(NaiveDate, i32)],
+    livre: &[(NaiveDate, i32)],
+    retours: &[(NaiveDate, i32)],
+) -> Value {
+    use std::collections::BTreeMap;
+    let fmap: BTreeMap<NaiveDate, (i32, i32)> = fermes.iter().map(|(d, c, o)| (*d, (*c, *o))).collect();
+    let mmap: BTreeMap<NaiveDate, i32> = merged.iter().copied().collect();
+    let lmap: BTreeMap<NaiveDate, i32> = livre.iter().copied().collect();
+    let rmap: BTreeMap<NaiveDate, i32> = retours.iter().copied().collect();
+    let days = week_days(today);
+    let mut tot = [0i64; 5];
+    let rows: Vec<Value> = days
+        .iter()
+        .map(|d| {
+            let (c, o) = fmap.get(d).copied().unwrap_or((0, 0));
+            let m = mmap.get(d).copied().unwrap_or(0);
+            let l = lmap.get(d).copied().unwrap_or(0);
+            let r = rmap.get(d).copied().unwrap_or(0);
+            for (i, n) in [c, o, m, l, r].iter().enumerate() {
+                tot[i] += i64::from(*n);
+            }
+            json!({
+                "date": d.to_string(),
+                "label": format!("{} {:02}/{:02}", JOURS[d.weekday().num_days_from_monday() as usize], d.day(), d.month()),
+                "closures": c, "ouverts": o, "merged": m, "livre_termine": l, "retours": r,
+            })
+        })
+        .collect();
+    json!({
+        "schema_version": 1,
+        "days": rows,
+        "totals": { "closures": tot[0], "ouverts": tot[1], "merged": tot[2], "livre_termine": tot[3], "retours": tot[4] },
+    })
+}
+
+const SQL_WM_FERMES: &str = "SELECT day, closures, opens FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 ORDER BY day";
+const SQL_WM_MERGED: &str = "SELECT (merged_at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT mr_iid)::int AS n
+    FROM board.mr_state WHERE state = 'merged' AND merged_at IS NOT NULL
+      AND (merged_at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+const SQL_WM_LIVRE: &str = "SELECT (at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT ticket_key)::int AS n
+    FROM board.ticket_status_event WHERE board.bucket(to_status) IN ('Livré (Dev)', 'Terminé')
+      AND (at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+const SQL_WM_RETOURS: &str = "SELECT (at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT ticket_key)::int AS n
+    FROM board.ticket_status_event WHERE board.bucket(to_status) = 'Retour recette'
+      AND (at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+
+async fn week_metrics(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    let today = Utc::now().with_timezone(&Paris).date_naive();
+    let days = week_days(today);
+    let (start, end) = (days[0], *days.last().unwrap());
+    let fermes: Vec<(NaiveDate, i32, i32)> = sqlx::query_as(SQL_WM_FERMES).bind(start).bind(end).fetch_all(pool).await?;
+    let merged: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_MERGED).bind(start).bind(end).fetch_all(pool).await?;
+    let livre: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_LIVRE).bind(start).bind(end).fetch_all(pool).await?;
+    let retours: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_RETOURS).bind(start).bind(end).fetch_all(pool).await?;
+    Ok(Json(with_server_time(assemble_week_metrics(today, &fermes, &merged, &livre, &retours))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,6 +943,22 @@ mod tests {
     }
 
     #[test]
+    fn thread_opens_acceptes_et_refus_comptes_dans_total() {
+        // Rétrocompatibilité : payload sans thread_opens accepté (autres collecteurs).
+        assert_eq!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": 7 }] }))).unwrap().total, 1);
+        let c = validate(&base(json!({
+            "thread_opens": [{ "day": "2026-12-15", "opens": 4 }, { "day": "2026-12-14", "opens": 0 }],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 2);
+        assert!(validate(&base(json!({ "thread_opens": [{ "day": "2026-12-15", "opens": -1 }] }))).is_err());
+        assert!(validate(&base(json!({
+            "thread_opens": [{ "day": "2026-12-15", "opens": 1 }, { "day": "2026-12-15", "opens": 2 }],
+        })))
+        .is_err());
+    }
+
+    #[test]
     fn fenetre_thread_closures_defaut_14_borne_1_60() {
         assert_eq!(clamp_days(None), 14);
         assert_eq!(clamp_days(Some("7")), 7);
@@ -867,6 +984,23 @@ mod tests {
         let v1 = assemble_thread_closures(d("2026-12-15"), &rows, 1);
         assert_eq!(v1["days"], json!([{ "day": "2026-12-15", "closures": 0 }]));
         assert_eq!(v1["total_7d"], 0);
+    }
+
+    #[test]
+    fn week_metrics_zero_remplis_sur_les_5_jours_ouvres_et_totaux() {
+        // mardi 15/12/2026 : fenêtre = mer. 09, jeu. 10, ven. 11, lun. 14, mar. 15 (week-end sauté)
+        let fermes = vec![(d("2026-12-15"), 7, 3), (d("2026-12-09"), 5, 4), (d("2026-12-08"), 9, 9)];
+        let merged = vec![(d("2026-12-14"), 2)];
+        let livre = vec![(d("2026-12-14"), 1), (d("2026-12-15"), 3)];
+        let retours = vec![(d("2026-12-10"), 1)];
+        let v = assemble_week_metrics(d("2026-12-15"), &fermes, &merged, &livre, &retours);
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 5);
+        assert_eq!(days[0], json!({ "date": "2026-12-09", "label": "mer. 09/12", "closures": 5, "ouverts": 4, "merged": 0, "livre_termine": 0, "retours": 0 }));
+        assert_eq!(days[2], json!({ "date": "2026-12-11", "label": "ven. 11/12", "closures": 0, "ouverts": 0, "merged": 0, "livre_termine": 0, "retours": 0 }));
+        assert_eq!(days[4], json!({ "date": "2026-12-15", "label": "mar. 15/12", "closures": 7, "ouverts": 3, "merged": 0, "livre_termine": 3, "retours": 0 }));
+        // Le 08/12 est hors fenêtre : ni ligne ni total.
+        assert_eq!(v["totals"], json!({ "closures": 12, "ouverts": 7, "merged": 2, "livre_termine": 4, "retours": 1 }));
     }
 
     // ── page Semaine ──
