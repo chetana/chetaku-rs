@@ -2,10 +2,10 @@
 # Éprouve chaque test de test-alerte-retours.sh : une mutation sur la ligne de la règle de 0002, le test doit rougir.
 # Usage : PGHOST=127.0.0.1 PGPORT=55442 PGUSER=postgres PGPASSWORD=t ./mutations-alerte-retours.sh   (jamais la prod)
 set -u
-HERE="$(cd "$(dirname "$0")" && pwd)"; TMP="$(mktemp -d)"; BAD=0
+HERE="$(cd "$(dirname "$0")" && pwd)"; TMP="$(mktemp -d)"; KILLED=0; SURV=0; EQUIV=0; ERRS=0
 mut() { # nom ; ancien ; nouveau ; (optionnel) 2e ancien ; 2e nouveau
   rm -rf "$TMP"/*; cp -a "$HERE"/. "$TMP"/
-  python3 - "$TMP/${F:-0002_alerte_retours.sql}" "$2" "$3" "${4:-}" "${5:-}" "${6:-}" "${7:-}" <<'PY' || { echo "ERREUR mutation « $1 » : texte introuvable ou non unique"; BAD=1; return; }
+  python3 - "$TMP/${F:-0002_alerte_retours.sql}" "$2" "$3" "${4:-}" "${5:-}" "${6:-}" "${7:-}" <<'PY' || { echo "ERREUR    $1 : texte introuvable ou non unique (mutation non jouée)"; ERRS=$((ERRS+1)); return; }
 import sys
 f, *pairs = sys.argv[1:]
 s = open(f).read()
@@ -18,7 +18,14 @@ for a, b in zip(pairs[0::2], pairs[1::2]):
 open(f, "w").write(s)
 PY
   out="$(SQL_DIR="$TMP" "$HERE"/test-alerte-retours.sh 2>&1)"; rc=$?
-  if [ $rc -ne 0 ]; then echo "TUÉE      $1  ← $(echo "$out" | grep -c "^FAIL") FAIL : $(echo "$out" | grep '^FAIL' | sed -E 's/^FAIL ([^ ]+ [^ ]+).*/\1/' | head -4 | tr '\n' ';')"; else case "$1" in "(équivalente)"*) echo "ÉQUIVALENTE $1 (survie attendue : le filtre de départ exclut déjà tout ce que la garde exclurait)";; *) echo "SURVIVANTE $1"; BAD=1;; esac; fi
+  nfail=$(echo "$out" | grep -c "^FAIL")
+  if [ $rc -ne 0 ] && [ "$nfail" -ge 1 ]; then
+    KILLED=$((KILLED+1)); echo "TUÉE      $1  ← $nfail FAIL : $(echo "$out" | grep '^FAIL' | sed -E 's/^FAIL ([^ ]+ [^ ]+).*/\1/' | head -4 | tr '\n' ';')"
+  elif [ $rc -ne 0 ]; then
+    ERRS=$((ERRS+1)); echo "ERREUR    $1  ← rc=$rc sans aucune ligne FAIL (le harnais a planté, la mutation n'est PAS comptée comme tuée) : $(echo "$out" | tail -n 2 | tr '\n' ' ' | cut -c1-200)"
+  else
+    case "$1" in "(équivalente)"*) EQUIV=$((EQUIV+1)); echo "ÉQUIVALENTE $1 (survie attendue : le filtre de départ exclut déjà tout ce que la garde exclurait)";; *) SURV=$((SURV+1)); echo "SURVIVANTE $1";; esac
+  fi
 }
 # Contrôle de départ : le SQL non muté doit tout passer, sinon les « kills » seraient du bruit (fichiers manquants, base absente...).
 cp -a "$HERE"/. "$TMP"/
@@ -59,4 +66,10 @@ mut "doublon : comparé aux retours de TOUS les auteurs (filtre auteur après le
 mut "alerte : JOIN board.ticket → LEFT JOIN (M14)" "FROM board.retours_de_fond(ref) f JOIN board.ticket t USING (ticket_key)" "FROM board.retours_de_fond(ref) f LEFT JOIN board.ticket t USING (ticket_key)"
 mut "fenêtre : férié non exclu dans le CASE de retour_debut (M17)" "AND d NOT IN (SELECT day FROM board.holiday)" ""
 F=0001_board.sql mut "fenêtre : fériés non exclus dans workday_back (M18)" "WHERE extract(isodow FROM g) < 6 AND g::date NOT IN (SELECT day FROM board.holiday)" "WHERE extract(isodow FROM g) < 6"
-rm -rf "$TMP"; [ $BAD = 0 ] && echo "TOUTES LES MUTATIONS TUÉES" || { echo "MUTATION(S) SURVIVANTE(S) OU ERREUR"; exit 1; }
+rm -rf "$TMP"
+echo "BILAN : $KILLED tuée(s), $SURV survivante(s), $EQUIV équivalente(s) (survie attendue), $ERRS erreur(s) de harnais"
+if [ "$SURV" = 0 ] && [ "$ERRS" = 0 ]; then
+  if [ "$EQUIV" = 0 ]; then echo "TOUTES LES MUTATIONS TUÉES"; else echo "AUCUNE SURVIVANTE RÉELLE : $KILLED tuées + $EQUIV équivalente(s) justifiée(s) ci-dessus"; fi
+  exit 0
+fi
+echo "MUTATION(S) SURVIVANTE(S) OU ERREUR(S) : à traiter"; exit 1
