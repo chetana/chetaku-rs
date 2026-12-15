@@ -448,8 +448,11 @@ const SQL_THREAD_CLOSURES: &str = "INSERT INTO board.thread_closure_day (day, cl
     SELECT day, closures, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, closures int)
     ON CONFLICT (day) DO UPDATE SET closures = EXCLUDED.closures, updated_at = now()";
 
-const SQL_THREAD_OPENS: &str = "INSERT INTO board.thread_closure_day (day, opens, updated_at)
-    SELECT day, opens, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, opens int)
+// closures=0 dans la ligne proposée : la colonne est NOT NULL sans défaut, Postgres la
+// vérifie sur la ligne proposée même quand le conflit part en DO UPDATE (vu en prod le
+// 15/12 : ingest 500 dès la réémission de thread_opens). En conflit, closures n'est pas touché.
+const SQL_THREAD_OPENS: &str = "INSERT INTO board.thread_closure_day (day, closures, opens, updated_at)
+    SELECT day, 0, opens, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, opens int)
     ON CONFLICT (day) DO UPDATE SET opens = EXCLUDED.opens, updated_at = now()";
 
 // last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
