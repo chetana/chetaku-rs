@@ -28,6 +28,14 @@ psql -d postgres -qc "drop database if exists board_down_test" -c "create databa
 psql -d board_down_test -qc "create table public.sentinelle(a int)" >/dev/null
 psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0001_board.sql" >/dev/null 2>&1
 ok "up appliqué (schéma board présent)" "$(psql -d board_down_test -tAc "select count(*) from pg_namespace where nspname='board'")" "1"
+# 0002 additif : table créée, upsert par jour écrase (jamais additionne), down propre sans toucher au schéma.
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0002_thread_closure_day.sql" >/dev/null 2>&1
+ok "0002 up : thread_closure_day présent" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='thread_closure_day'")" "1"
+psql -d board_down_test -q -c "insert into board.thread_closure_day(day,closures) values ('2026-12-15',7) on conflict (day) do update set closures=excluded.closures" -c "insert into board.thread_closure_day(day,closures) values ('2026-12-15',3) on conflict (day) do update set closures=excluded.closures" >/dev/null
+ok "0002 upsert écrase le jour" "$(psql -d board_down_test -tAc "select closures from board.thread_closure_day where day='2026-12-15'")" "3"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0002_thread_closure_day.down.sql" >/dev/null 2>&1
+ok "0002 down : table retirée" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='thread_closure_day'")" "0"
+ok "0002 down laisse le schéma board" "$(psql -d board_down_test -tAc "select count(*) from pg_namespace where nspname='board'")" "1"
 psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0001_board.down.sql" >/dev/null 2>&1
 ok "down retire board" "$(psql -d board_down_test -tAc "select count(*) from pg_namespace where nspname='board'")" "0"
 ok "down laisse public intact" "$(psql -d board_down_test -tAc "select count(*) from public.sentinelle")" "0"

@@ -1,9 +1,9 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
-//! Lecture : `GET /board/epics` et `GET /board/week`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures` et `GET /board/week-metrics`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{header, HeaderMap, HeaderValue, Method},
     routing::{get, post},
     Json, Router,
@@ -24,6 +24,7 @@ use crate::routes::runs::token_ok;
 
 pub const MAX_BODY: usize = 1024 * 1024;
 const MAX_ROWS: usize = 5000;
+const MAX_CLOSURES_PER_DAY: i32 = 1_000_000;
 const CACHE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -59,6 +60,8 @@ fn router_with(state: BoardState) -> Router<PgPool> {
     Router::new()
         .route("/board/epics", get(epics))
         .route("/board/week", get(week))
+        .route("/board/thread-closures", get(thread_closures))
+        .route("/board/week-metrics", get(week_metrics))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -120,6 +123,10 @@ pub struct Payload {
     items: Vec<RawItem>,
     #[serde(default)]
     decisions: Vec<RawDecision>,
+    #[serde(default)]
+    thread_closures: Vec<RawThreadClosure>,
+    #[serde(default)]
+    thread_opens: Vec<RawThreadOpen>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -214,6 +221,25 @@ struct RawItem {
     epic_key: Option<String>,
 }
 
+/// Compteur quotidien de fils de review fermés (jour de Paris de la dernière mise à jour
+/// du fil — GitLab n'expose pas `resolved_at`, voir le collecteur). Fenêtre glissante
+/// envoyée par le collecteur, zéros inclus : l'ingest écrase le jour, il ne l'additionne pas.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawThreadClosure {
+    day: NaiveDate,
+    closures: i32,
+}
+
+/// Fils résolvables créés ce jour-là (1re note résolvable, voir le collecteur). Même fenêtre
+/// et même upsert par valeur absolue que RawThreadClosure, colonne `opens` de la même table.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawThreadOpen {
+    day: NaiveDate,
+    opens: i32,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawDecision {
@@ -264,8 +290,8 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             return err("error_class invalide (a-z _, ≤ 24)");
         }
     }
-    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len();
-    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len()].iter().any(|n| *n > MAX_ROWS) {
+    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len();
+    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len()].iter().any(|n| *n > MAX_ROWS) {
         return Err(format!("trop de lignes (≤ {MAX_ROWS} par liste)"));
     }
     for e in &mut p.epics {
@@ -333,9 +359,30 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         d.sujet = d.sujet.as_deref().map(|t| clip(t, 120));
         d.statut = d.statut.as_deref().map(|t| clip(t, 24));
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for c in &p.thread_closures {
+            if !(0..=MAX_CLOSURES_PER_DAY).contains(&c.closures) {
+                return err("thread_closure invalide (closures hors bornes)");
+            }
+            if !seen.insert(c.day) {
+                return err("thread_closure invalide (jour en double)");
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for c in &p.thread_opens {
+            if !(0..=MAX_CLOSURES_PER_DAY).contains(&c.opens) {
+                return err("thread_open invalide (opens hors bornes)");
+            }
+            if !seen.insert(c.day) {
+                return err("thread_open invalide (jour en double)");
+            }
+        }
+    }
     let rows = json!({
         "epics": p.epics, "tickets": p.tickets, "events": p.ticket_events, "days": p.epic_days,
-        "mrs": p.mrs, "items": p.items, "decisions": p.decisions,
+        "mrs": p.mrs, "items": p.items, "decisions": p.decisions, "thread_closures": p.thread_closures,
+        "thread_opens": p.thread_opens,
     });
     Ok(Clean { payload: p, rows, total })
 }
@@ -396,6 +443,18 @@ const SQL_DECISIONS: &str = "INSERT INTO board.decision (line_hash, decided_on, 
     FROM jsonb_to_recordset($1::jsonb) AS x(line_hash text, decided_on date, item_no int, sujet text, statut text, epic_key text, mr_iid int)
     ON CONFLICT (line_hash) DO NOTHING";
 
+// Compteur par jour, valeur absolue de la fenêtre envoyée par le collecteur (zéros inclus) : écrase, n'additionne jamais.
+const SQL_THREAD_CLOSURES: &str = "INSERT INTO board.thread_closure_day (day, closures, updated_at)
+    SELECT day, closures, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, closures int)
+    ON CONFLICT (day) DO UPDATE SET closures = EXCLUDED.closures, updated_at = now()";
+
+// closures=0 dans la ligne proposée : la colonne est NOT NULL sans défaut, Postgres la
+// vérifie sur la ligne proposée même quand le conflit part en DO UPDATE (vu en prod le
+// 15/12 : ingest 500 dès la réémission de thread_opens). En conflit, closures n'est pas touché.
+const SQL_THREAD_OPENS: &str = "INSERT INTO board.thread_closure_day (day, closures, opens, updated_at)
+    SELECT day, 0, opens, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, opens int)
+    ON CONFLICT (day) DO UPDATE SET opens = EXCLUDED.opens, updated_at = now()";
+
 // last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
 const SQL_SOURCE: &str = "INSERT INTO board.source_state (source, status, last_ok_at, last_attempt_at, data_as_of, error_class, every_seconds, rows_written)
     VALUES ($1, $2, CASE WHEN $2 = 'ok' THEN now() END, now(), $3, $4, $5, $6)
@@ -425,6 +484,8 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
     sqlx::query(SQL_MRS).bind(&c.rows["mrs"]).execute(&mut *tx).await?;
     sqlx::query(SQL_ITEMS).bind(&c.rows["items"]).execute(&mut *tx).await?;
     sqlx::query(SQL_DECISIONS).bind(&c.rows["decisions"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_THREAD_CLOSURES).bind(&c.rows["thread_closures"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_THREAD_OPENS).bind(&c.rows["thread_opens"]).execute(&mut *tx).await?;
     sqlx::query(SQL_SOURCE)
         .bind(&p.source).bind(&p.status).bind(p.data_as_of).bind(&p.error_class).bind(p.every_seconds).bind(c.total as i32)
         .execute(&mut *tx).await?;
@@ -668,6 +729,138 @@ async fn week(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Va
     Ok(Json(with_server_time(v)))
 }
 
+// ── compteur quotidien de fils fermés ─────────────────────────────────────────
+// Série jour → nombre de fils de review entièrement résolus, datée au jour de Paris de
+// la dernière mise à jour du fil (le collecteur documente l'approximation : GitLab
+// n'expose pas `resolved_at`). Fenêtre remplie à zéro, `total_7d` = somme des 7 derniers jours.
+
+#[derive(Debug, Deserialize)]
+struct ThreadClosuresParams {
+    #[serde(default)]
+    days: Option<String>,
+}
+
+/// Fenêtre demandée bornée 1..60, défaut 14 (même clamping silencieux que runs::clamp_limit).
+pub fn clamp_days(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.parse::<i64>().ok()).unwrap_or(14).clamp(1, 60)
+}
+
+pub fn assemble_thread_closures(today: NaiveDate, rows: &[(NaiveDate, i32)], days: i64) -> Value {
+    use std::collections::BTreeMap;
+    let by_day: BTreeMap<NaiveDate, i32> = rows.iter().copied().collect();
+    let start = today - chrono::Duration::days(days - 1);
+    let window: Vec<(NaiveDate, i32)> = (0..days)
+        .map(|i| {
+            let d = start + chrono::Duration::days(i);
+            (d, by_day.get(&d).copied().unwrap_or(0))
+        })
+        .collect();
+    let total_7d: i64 = window.iter().rev().take(7).map(|(_, n)| i64::from(*n)).sum();
+    let total_window: i64 = window.iter().map(|(_, n)| i64::from(*n)).sum();
+    json!({
+        "schema_version": 1,
+        "window_days": days,
+        "days": window.iter().map(|(d, n)| json!({ "day": d.to_string(), "closures": n })).collect::<Vec<_>>(),
+        "total_7d": total_7d,
+        "total_window": total_window,
+    })
+}
+
+async fn thread_closures(
+    State(s): State<BoardState>,
+    headers: HeaderMap,
+    Query(params): Query<ThreadClosuresParams>,
+) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    let days = clamp_days(params.days.as_deref());
+    let today = Utc::now().with_timezone(&Paris).date_naive();
+    let start = today - chrono::Duration::days(days - 1);
+    // Pas de cache 10 s comme les autres lectures : la fenêtre varie avec `days`, la requête est triviale.
+    let rows: Vec<(NaiveDate, i32)> = sqlx::query_as(
+        "SELECT day, closures FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 ORDER BY day",
+    )
+    .bind(start)
+    .bind(today)
+    .fetch_all(pool)
+    .await?;
+    Ok(Json(with_server_time(assemble_thread_closures(today, &rows, days))))
+}
+
+// ── compteurs quotidiens de la page Semaine ───────────────────────────────────
+// Endpoint séparé de /board/week (même garde JWT) : si la table thread_closure_day
+// n'existe pas encore (migration 0002 non jouée), GET /board/week-metrics échoue seul
+// et la page Semaine reste servie — les compteurs s'affichent alors en « indisponibles ».
+// Par jour ouvré (mêmes 5 jours que /board/week, zéro-remplissage) :
+//   closures      fils entièrement résolus datés au jour de leur dernière mise à jour
+//                 (approximation documentée dans le collecteur) ;
+//   ouverts       fils résolvables créés ce jour-là (1re note résolvable) ;
+//   merged        MR distinctes fusionnées ce jour-là (merged_at, jour de Paris) ;
+//   livre_termine tickets distincts passés en Livré (Dev) ou Terminé (bucket(to_status)) ;
+//   retours       tickets distincts passés en Retour recette.
+
+pub fn assemble_week_metrics(
+    today: NaiveDate,
+    fermes: &[(NaiveDate, i32, i32)],
+    merged: &[(NaiveDate, i32)],
+    livre: &[(NaiveDate, i32)],
+    retours: &[(NaiveDate, i32)],
+) -> Value {
+    use std::collections::BTreeMap;
+    let fmap: BTreeMap<NaiveDate, (i32, i32)> = fermes.iter().map(|(d, c, o)| (*d, (*c, *o))).collect();
+    let mmap: BTreeMap<NaiveDate, i32> = merged.iter().copied().collect();
+    let lmap: BTreeMap<NaiveDate, i32> = livre.iter().copied().collect();
+    let rmap: BTreeMap<NaiveDate, i32> = retours.iter().copied().collect();
+    let days = week_days(today);
+    let mut tot = [0i64; 5];
+    let rows: Vec<Value> = days
+        .iter()
+        .map(|d| {
+            let (c, o) = fmap.get(d).copied().unwrap_or((0, 0));
+            let m = mmap.get(d).copied().unwrap_or(0);
+            let l = lmap.get(d).copied().unwrap_or(0);
+            let r = rmap.get(d).copied().unwrap_or(0);
+            for (i, n) in [c, o, m, l, r].iter().enumerate() {
+                tot[i] += i64::from(*n);
+            }
+            json!({
+                "date": d.to_string(),
+                "label": format!("{} {:02}/{:02}", JOURS[d.weekday().num_days_from_monday() as usize], d.day(), d.month()),
+                "closures": c, "ouverts": o, "merged": m, "livre_termine": l, "retours": r,
+            })
+        })
+        .collect();
+    json!({
+        "schema_version": 1,
+        "days": rows,
+        "totals": { "closures": tot[0], "ouverts": tot[1], "merged": tot[2], "livre_termine": tot[3], "retours": tot[4] },
+    })
+}
+
+const SQL_WM_FERMES: &str = "SELECT day, closures, opens FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 ORDER BY day";
+const SQL_WM_MERGED: &str = "SELECT (merged_at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT mr_iid)::int AS n
+    FROM board.mr_state WHERE state = 'merged' AND merged_at IS NOT NULL
+      AND (merged_at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+const SQL_WM_LIVRE: &str = "SELECT (at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT ticket_key)::int AS n
+    FROM board.ticket_status_event WHERE board.bucket(to_status) IN ('Livré (Dev)', 'Terminé')
+      AND (at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+const SQL_WM_RETOURS: &str = "SELECT (at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT ticket_key)::int AS n
+    FROM board.ticket_status_event WHERE board.bucket(to_status) = 'Retour recette'
+      AND (at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+
+async fn week_metrics(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    let today = Utc::now().with_timezone(&Paris).date_naive();
+    let days = week_days(today);
+    let (start, end) = (days[0], *days.last().unwrap());
+    let fermes: Vec<(NaiveDate, i32, i32)> = sqlx::query_as(SQL_WM_FERMES).bind(start).bind(end).fetch_all(pool).await?;
+    let merged: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_MERGED).bind(start).bind(end).fetch_all(pool).await?;
+    let livre: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_LIVRE).bind(start).bind(end).fetch_all(pool).await?;
+    let retours: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_RETOURS).bind(start).bind(end).fetch_all(pool).await?;
+    Ok(Json(with_server_time(assemble_week_metrics(today, &fermes, &merged, &livre, &retours))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +918,92 @@ mod tests {
         assert!(validate(&base(d(json!({ "Terminé": -1 })))).is_err());
         assert!(validate(&base(d(json!({ "Terminé": "x" })))).is_err());
         assert!(validate(&base(d(json!({ "Terminé": 2 })))).is_ok());
+    }
+
+    // ── compteur quotidien de fils fermés ──
+
+    #[test]
+    fn thread_closures_acceptes_absents_ou_non_et_comptes_dans_total() {
+        // Rétrocompatibilité : un payload sans la clé reste accepté tel quel.
+        assert_eq!(validate(&base(json!({}))).unwrap().total, 0);
+        let c = validate(&base(json!({
+            "thread_closures": [{ "day": "2026-12-15", "closures": 7 }, { "day": "2026-12-14", "closures": 0 }],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 2);
+    }
+
+    #[test]
+    fn thread_closures_refuse_negatif_trop_grand_doublon_et_jour_invalide() {
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": -1 }] }))).is_err());
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": 1_000_001 }] }))).is_err());
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": "7" }] }))).is_err());
+        assert!(validate(&base(json!({
+            "thread_closures": [{ "day": "2026-12-15", "closures": 1 }, { "day": "2026-12-15", "closures": 2 }],
+        })))
+        .is_err());
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-13-15", "closures": 1 }] }))).is_err());
+    }
+
+    #[test]
+    fn thread_opens_acceptes_et_refus_comptes_dans_total() {
+        // Rétrocompatibilité : payload sans thread_opens accepté (autres collecteurs).
+        assert_eq!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": 7 }] }))).unwrap().total, 1);
+        let c = validate(&base(json!({
+            "thread_opens": [{ "day": "2026-12-15", "opens": 4 }, { "day": "2026-12-14", "opens": 0 }],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 2);
+        assert!(validate(&base(json!({ "thread_opens": [{ "day": "2026-12-15", "opens": -1 }] }))).is_err());
+        assert!(validate(&base(json!({
+            "thread_opens": [{ "day": "2026-12-15", "opens": 1 }, { "day": "2026-12-15", "opens": 2 }],
+        })))
+        .is_err());
+    }
+
+    #[test]
+    fn fenetre_thread_closures_defaut_14_borne_1_60() {
+        assert_eq!(clamp_days(None), 14);
+        assert_eq!(clamp_days(Some("7")), 7);
+        assert_eq!(clamp_days(Some("0")), 1);
+        assert_eq!(clamp_days(Some("-3")), 1);
+        assert_eq!(clamp_days(Some("61")), 60);
+        assert!(clamp_days(Some("abc")) == 14);
+    }
+
+    #[test]
+    fn serie_thread_closures_zero_remplie_totaux_et_hors_fenetre_ignores() {
+        let rows = vec![(d("2026-12-14"), 3), (d("2026-12-09"), 5), (d("2026-12-05"), 4), (d("2026-11-01"), 99)];
+        let v = assemble_thread_closures(d("2026-12-15"), &rows, 14);
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 14);
+        assert_eq!(days[0], json!({ "day": "2026-12-02", "closures": 0 }));
+        assert_eq!(days[12], json!({ "day": "2026-12-14", "closures": 3 }));
+        assert_eq!(days[13], json!({ "day": "2026-12-15", "closures": 0 }));
+        assert_eq!(v["window_days"], 14);
+        assert_eq!(v["total_7d"], 8); // 09/12 (5) + 14/12 (3) ; le 05/12 est hors des 7 derniers jours
+        assert_eq!(v["total_window"], 12); // le 01/11 est hors fenêtre
+        // Fenêtre d'un jour : seul aujourd'hui compte.
+        let v1 = assemble_thread_closures(d("2026-12-15"), &rows, 1);
+        assert_eq!(v1["days"], json!([{ "day": "2026-12-15", "closures": 0 }]));
+        assert_eq!(v1["total_7d"], 0);
+    }
+
+    #[test]
+    fn week_metrics_zero_remplis_sur_les_5_jours_ouvres_et_totaux() {
+        // mardi 15/12/2026 : fenêtre = mer. 09, jeu. 10, ven. 11, lun. 14, mar. 15 (week-end sauté)
+        let fermes = vec![(d("2026-12-15"), 7, 3), (d("2026-12-09"), 5, 4), (d("2026-12-08"), 9, 9)];
+        let merged = vec![(d("2026-12-14"), 2)];
+        let livre = vec![(d("2026-12-14"), 1), (d("2026-12-15"), 3)];
+        let retours = vec![(d("2026-12-10"), 1)];
+        let v = assemble_week_metrics(d("2026-12-15"), &fermes, &merged, &livre, &retours);
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 5);
+        assert_eq!(days[0], json!({ "date": "2026-12-09", "label": "mer. 09/12", "closures": 5, "ouverts": 4, "merged": 0, "livre_termine": 0, "retours": 0 }));
+        assert_eq!(days[2], json!({ "date": "2026-12-11", "label": "ven. 11/12", "closures": 0, "ouverts": 0, "merged": 0, "livre_termine": 0, "retours": 0 }));
+        assert_eq!(days[4], json!({ "date": "2026-12-15", "label": "mar. 15/12", "closures": 7, "ouverts": 3, "merged": 0, "livre_termine": 3, "retours": 0 }));
+        // Le 08/12 est hors fenêtre : ni ligne ni total.
+        assert_eq!(v["totals"], json!({ "closures": 12, "ouverts": 7, "merged": 2, "livre_termine": 4, "retours": 1 }));
     }
 
     // ── page Semaine ──
