@@ -1,9 +1,9 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
-//! Lecture : `GET /board/epics` et `GET /board/week`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! Lecture : `GET /board/epics`, `GET /board/week` et `GET /board/thread-closures`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Query, State},
     http::{header, HeaderMap, HeaderValue, Method},
     routing::{get, post},
     Json, Router,
@@ -24,6 +24,7 @@ use crate::routes::runs::token_ok;
 
 pub const MAX_BODY: usize = 1024 * 1024;
 const MAX_ROWS: usize = 5000;
+const MAX_CLOSURES_PER_DAY: i32 = 1_000_000;
 const CACHE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
@@ -59,6 +60,7 @@ fn router_with(state: BoardState) -> Router<PgPool> {
     Router::new()
         .route("/board/epics", get(epics))
         .route("/board/week", get(week))
+        .route("/board/thread-closures", get(thread_closures))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -120,6 +122,8 @@ pub struct Payload {
     items: Vec<RawItem>,
     #[serde(default)]
     decisions: Vec<RawDecision>,
+    #[serde(default)]
+    thread_closures: Vec<RawThreadClosure>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -214,6 +218,16 @@ struct RawItem {
     epic_key: Option<String>,
 }
 
+/// Compteur quotidien de fils de review fermés (jour de Paris de la dernière mise à jour
+/// du fil — GitLab n'expose pas `resolved_at`, voir le collecteur). Fenêtre glissante
+/// envoyée par le collecteur, zéros inclus : l'ingest écrase le jour, il ne l'additionne pas.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawThreadClosure {
+    day: NaiveDate,
+    closures: i32,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawDecision {
@@ -264,8 +278,8 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             return err("error_class invalide (a-z _, ≤ 24)");
         }
     }
-    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len();
-    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len()].iter().any(|n| *n > MAX_ROWS) {
+    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len();
+    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len()].iter().any(|n| *n > MAX_ROWS) {
         return Err(format!("trop de lignes (≤ {MAX_ROWS} par liste)"));
     }
     for e in &mut p.epics {
@@ -333,9 +347,20 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         d.sujet = d.sujet.as_deref().map(|t| clip(t, 120));
         d.statut = d.statut.as_deref().map(|t| clip(t, 24));
     }
+    {
+        let mut seen = std::collections::HashSet::new();
+        for c in &p.thread_closures {
+            if !(0..=MAX_CLOSURES_PER_DAY).contains(&c.closures) {
+                return err("thread_closure invalide (closures hors bornes)");
+            }
+            if !seen.insert(c.day) {
+                return err("thread_closure invalide (jour en double)");
+            }
+        }
+    }
     let rows = json!({
         "epics": p.epics, "tickets": p.tickets, "events": p.ticket_events, "days": p.epic_days,
-        "mrs": p.mrs, "items": p.items, "decisions": p.decisions,
+        "mrs": p.mrs, "items": p.items, "decisions": p.decisions, "thread_closures": p.thread_closures,
     });
     Ok(Clean { payload: p, rows, total })
 }
@@ -396,6 +421,11 @@ const SQL_DECISIONS: &str = "INSERT INTO board.decision (line_hash, decided_on, 
     FROM jsonb_to_recordset($1::jsonb) AS x(line_hash text, decided_on date, item_no int, sujet text, statut text, epic_key text, mr_iid int)
     ON CONFLICT (line_hash) DO NOTHING";
 
+// Compteur par jour, valeur absolue de la fenêtre envoyée par le collecteur (zéros inclus) : écrase, n'additionne jamais.
+const SQL_THREAD_CLOSURES: &str = "INSERT INTO board.thread_closure_day (day, closures, updated_at)
+    SELECT day, closures, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, closures int)
+    ON CONFLICT (day) DO UPDATE SET closures = EXCLUDED.closures, updated_at = now()";
+
 // last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
 const SQL_SOURCE: &str = "INSERT INTO board.source_state (source, status, last_ok_at, last_attempt_at, data_as_of, error_class, every_seconds, rows_written)
     VALUES ($1, $2, CASE WHEN $2 = 'ok' THEN now() END, now(), $3, $4, $5, $6)
@@ -425,6 +455,7 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
     sqlx::query(SQL_MRS).bind(&c.rows["mrs"]).execute(&mut *tx).await?;
     sqlx::query(SQL_ITEMS).bind(&c.rows["items"]).execute(&mut *tx).await?;
     sqlx::query(SQL_DECISIONS).bind(&c.rows["decisions"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_THREAD_CLOSURES).bind(&c.rows["thread_closures"]).execute(&mut *tx).await?;
     sqlx::query(SQL_SOURCE)
         .bind(&p.source).bind(&p.status).bind(p.data_as_of).bind(&p.error_class).bind(p.every_seconds).bind(c.total as i32)
         .execute(&mut *tx).await?;
@@ -668,6 +699,64 @@ async fn week(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Va
     Ok(Json(with_server_time(v)))
 }
 
+// ── compteur quotidien de fils fermés ─────────────────────────────────────────
+// Série jour → nombre de fils de review entièrement résolus, datée au jour de Paris de
+// la dernière mise à jour du fil (le collecteur documente l'approximation : GitLab
+// n'expose pas `resolved_at`). Fenêtre remplie à zéro, `total_7d` = somme des 7 derniers jours.
+
+#[derive(Debug, Deserialize)]
+struct ThreadClosuresParams {
+    #[serde(default)]
+    days: Option<String>,
+}
+
+/// Fenêtre demandée bornée 1..60, défaut 14 (même clamping silencieux que runs::clamp_limit).
+pub fn clamp_days(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.parse::<i64>().ok()).unwrap_or(14).clamp(1, 60)
+}
+
+pub fn assemble_thread_closures(today: NaiveDate, rows: &[(NaiveDate, i32)], days: i64) -> Value {
+    use std::collections::BTreeMap;
+    let by_day: BTreeMap<NaiveDate, i32> = rows.iter().copied().collect();
+    let start = today - chrono::Duration::days(days - 1);
+    let window: Vec<(NaiveDate, i32)> = (0..days)
+        .map(|i| {
+            let d = start + chrono::Duration::days(i);
+            (d, by_day.get(&d).copied().unwrap_or(0))
+        })
+        .collect();
+    let total_7d: i64 = window.iter().rev().take(7).map(|(_, n)| i64::from(*n)).sum();
+    let total_window: i64 = window.iter().map(|(_, n)| i64::from(*n)).sum();
+    json!({
+        "schema_version": 1,
+        "window_days": days,
+        "days": window.iter().map(|(d, n)| json!({ "day": d.to_string(), "closures": n })).collect::<Vec<_>>(),
+        "total_7d": total_7d,
+        "total_window": total_window,
+    })
+}
+
+async fn thread_closures(
+    State(s): State<BoardState>,
+    headers: HeaderMap,
+    Query(params): Query<ThreadClosuresParams>,
+) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    let days = clamp_days(params.days.as_deref());
+    let today = Utc::now().with_timezone(&Paris).date_naive();
+    let start = today - chrono::Duration::days(days - 1);
+    // Pas de cache 10 s comme les autres lectures : la fenêtre varie avec `days`, la requête est triviale.
+    let rows: Vec<(NaiveDate, i32)> = sqlx::query_as(
+        "SELECT day, closures FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 ORDER BY day",
+    )
+    .bind(start)
+    .bind(today)
+    .fetch_all(pool)
+    .await?;
+    Ok(Json(with_server_time(assemble_thread_closures(today, &rows, days))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +814,59 @@ mod tests {
         assert!(validate(&base(d(json!({ "Terminé": -1 })))).is_err());
         assert!(validate(&base(d(json!({ "Terminé": "x" })))).is_err());
         assert!(validate(&base(d(json!({ "Terminé": 2 })))).is_ok());
+    }
+
+    // ── compteur quotidien de fils fermés ──
+
+    #[test]
+    fn thread_closures_acceptes_absents_ou_non_et_comptes_dans_total() {
+        // Rétrocompatibilité : un payload sans la clé reste accepté tel quel.
+        assert_eq!(validate(&base(json!({}))).unwrap().total, 0);
+        let c = validate(&base(json!({
+            "thread_closures": [{ "day": "2026-12-15", "closures": 7 }, { "day": "2026-12-14", "closures": 0 }],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 2);
+    }
+
+    #[test]
+    fn thread_closures_refuse_negatif_trop_grand_doublon_et_jour_invalide() {
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": -1 }] }))).is_err());
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": 1_000_001 }] }))).is_err());
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": "7" }] }))).is_err());
+        assert!(validate(&base(json!({
+            "thread_closures": [{ "day": "2026-12-15", "closures": 1 }, { "day": "2026-12-15", "closures": 2 }],
+        })))
+        .is_err());
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-13-15", "closures": 1 }] }))).is_err());
+    }
+
+    #[test]
+    fn fenetre_thread_closures_defaut_14_borne_1_60() {
+        assert_eq!(clamp_days(None), 14);
+        assert_eq!(clamp_days(Some("7")), 7);
+        assert_eq!(clamp_days(Some("0")), 1);
+        assert_eq!(clamp_days(Some("-3")), 1);
+        assert_eq!(clamp_days(Some("61")), 60);
+        assert!(clamp_days(Some("abc")) == 14);
+    }
+
+    #[test]
+    fn serie_thread_closures_zero_remplie_totaux_et_hors_fenetre_ignores() {
+        let rows = vec![(d("2026-12-14"), 3), (d("2026-12-09"), 5), (d("2026-12-05"), 4), (d("2026-11-01"), 99)];
+        let v = assemble_thread_closures(d("2026-12-15"), &rows, 14);
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 14);
+        assert_eq!(days[0], json!({ "day": "2026-12-02", "closures": 0 }));
+        assert_eq!(days[12], json!({ "day": "2026-12-14", "closures": 3 }));
+        assert_eq!(days[13], json!({ "day": "2026-12-15", "closures": 0 }));
+        assert_eq!(v["window_days"], 14);
+        assert_eq!(v["total_7d"], 8); // 09/12 (5) + 14/12 (3) ; le 05/12 est hors des 7 derniers jours
+        assert_eq!(v["total_window"], 12); // le 01/11 est hors fenêtre
+        // Fenêtre d'un jour : seul aujourd'hui compte.
+        let v1 = assemble_thread_closures(d("2026-12-15"), &rows, 1);
+        assert_eq!(v1["days"], json!([{ "day": "2026-12-15", "closures": 0 }]));
+        assert_eq!(v1["total_7d"], 0);
     }
 
     // ── page Semaine ──
