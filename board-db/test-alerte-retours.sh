@@ -186,6 +186,35 @@ P -c "create role $NOGRANT nologin"
 chk "rôle sans droit : ne lit pas v_alerts (rien n'est donné à PUBLIC)" "$(q "set role $NOGRANT; select count(*) from board.v_alerts" | grep -c 'permission denied')" "1"
 chk "rôle sans droit : ne lit pas ticket_status_event" "$(q "set role $NOGRANT; select count(*) from board.ticket_status_event" | grep -c 'permission denied')" "1"
 chk "aucune fonction de la règle n'est SECURITY DEFINER (pas d'élévation de droits)" "$(q "select count(*) from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='board' and p.prosecdef")" "0"
+# 11g. suite 6 : trous relevés par les mutations indépendantes (A5)
+for k in 410 411 412 413 414; do tk DAI-$k; done
+ev DAI-411 '2026-12-09 10:00+01' 'En cours' "$RR" "'$M'"; ev DAI-411 '2026-12-11 10:00+01' 'En cours' "$RR" "'$M'"
+chk "DAI-411 : « En cours » (statut Jira brut) → RR par Matthieu ×2 = départ non retenu, 0" "$(n DAI-411)" "0"
+ev DAI-412 '2026-12-09 10:00+01' "$LD" 'retour recette' "'$M'"; ev DAI-412 '2026-12-11 10:00+01' "$LD" 'retour recette' "'$M'"
+chk "DAI-412 : arrivée en casse différente (« retour recette ») ×2 = pas une arrivée, 0" "$(n DAI-412)" "0"
+ev DAI-413 "$(q "select (now() - interval '3 hours')::text")" "$LD" "$RR" "'$M'"; ev DAI-413 "$(q "select (now() - interval '20 seconds')::text")" "$LD" "$RR" "'$M'"
+chk "v_alerts : retour d'il y a 20 s compté (référence = now(), pas now() - 1 min)" "$(q "select count(*) from board.v_alerts where kind='aller_retour' and ref='DAI-413'")" "1"
+chk "CHECK author : 1 caractère accepté" "$(auth "'a'" 9)" "0"
+chk "rôle applicatif : n'est pas superuser" "$(q "select rolsuper from pg_roles where rolname='$APP'")" "f"
+for t in collector_run ticket_status_event mr_state decision holiday source_state epic ticket epic_day item; do chk "rôle applicatif : INSERT sur board.$t accordé" "$(q "select has_table_privilege('$APP','board.$t','INSERT')")" "t"; done
+for t in source_state epic ticket epic_day item; do chk "rôle applicatif : UPDATE sur board.$t accordé" "$(q "select has_table_privilege('$APP','board.$t','UPDATE')")" "t"; done
+for t in collector_run mr_state decision holiday; do chk "rôle applicatif : UPDATE sur board.$t refusé" "$(q "select has_table_privilege('$APP','board.$t','UPDATE')")" "f"; done
+chk "SET ROLE $APP : INSERT d'un événement passe" "$(q "set role $APP; insert into board.ticket_status_event(ticket_key,at,from_status,to_status,author) values ('DAI-414','2026-12-14 10:00+01','x','y','a'); select 'ok'" | tail -1)" "ok"
+# fériés : liste exacte saisie (à compléter chaque année) et effet sur la fenêtre
+chk "board.holiday : liste exacte des jours fériés saisis" "$(q "select string_agg(day::text, ',' order by day) from board.holiday")" "2026-12-25,2027-01-01,2027-03-29,2027-05-01,2027-05-06,2027-05-08,2027-05-17,2027-07-14,2027-08-15,2027-11-01,2027-11-11,2027-12-25"
+chk "férié 2027 : réf ven 16/07 (14 juillet sauté), début = ven 09/07 00:00" "$(pdeb '2027-07-16 12:00+02')" "2027-07-09 00:00"
+chk "férié 2027 : réf ven 05/11 (Toussaint lun 01/11 sautée), début = ven 29/10 00:00" "$(pdeb '2027-11-05 12:00+01')" "2027-10-29 00:00"
+chk "férié 2027 : réf ven 12/11 (Armistice jeu 11/11 sautée), début = ven 05/11 00:00" "$(pdeb '2027-11-12 12:00+01')" "2027-11-05 00:00"
+# calendrier : workdays_between exclut le jour de départ a, inclut b, saute week-ends et fériés
+wb() { q "select board.workdays_between('$1','$2')"; }
+chk "workdays_between(lun 14/12, ven 18/12) = 4 (a exclu, b inclus)" "$(wb 2026-12-14 2026-12-18)" "4"
+chk "workdays_between(jeu 24/12, lun 28/12) = 1 (25/12 férié, week-end sauté)" "$(wb 2026-12-24 2026-12-28)" "1"
+chk "workdays_between(a, a) = 0" "$(wb 2026-12-14 2026-12-14)" "0"
+# le seuil de l'alerte vient de board.retour_seuil() (plus de 2 écrit en dur dans la requête) : à 3, DAI-120 (n=2) n'alerte plus, DAI-403 (n=3) oui
+P -c "create or replace function board.retour_seuil() returns integer language sql immutable as 'select 3'"
+chk "seuil lu dans board.retour_seuil() : seuil 3 → DAI-120 (2 retours) n'alerte plus" "$(n DAI-120)" "0"
+chk "seuil lu dans board.retour_seuil() : seuil 3 → DAI-403 (3 retours) alerte" "$(n DAI-403)" "3"
+P -c "create or replace function board.retour_seuil() returns integer language sql immutable as 'select 2'"
 # 12. down.sql : la vue d'avant (0001) est restaurée à l'identique et les fonctions de la règle disparaissent
 psql -d postgres -qc "drop database if exists $DB2" -c "create database $DB2" >/dev/null
 P2() { psql -d $DB2 -q -v ON_ERROR_STOP=1 "$@" >/dev/null; }

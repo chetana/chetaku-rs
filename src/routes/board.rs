@@ -934,4 +934,25 @@ mod tests {
         assert_eq!(origine_renvoyee("https://evil.example").await, None);
         assert_eq!(origine_renvoyee("http://localhost:5174").await, None);
     }
+
+    #[tokio::test]
+    async fn cors_preflight_annonce_get_seul_et_les_deux_en_tetes_autorises() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let app = router_with(BoardState { pool: None, ingest_token: None }).with_state(PgPool::connect_lazy("postgres://x@127.0.0.1:1/x").unwrap());
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/board/epics")
+            .header("origin", "https://job-dashboard.chetana.fr")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "authorization,content-type")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let h = |n: &str| resp.headers().get(n).map(|v| v.to_str().unwrap().to_ascii_lowercase());
+        assert_eq!(h("access-control-allow-methods").as_deref(), Some("get"), "seule la lecture est autorisée depuis le navigateur");
+        let mut en_tetes: Vec<String> = h("access-control-allow-headers").unwrap().split(',').map(|x| x.trim().to_string()).collect();
+        en_tetes.sort();
+        assert_eq!(en_tetes, vec!["authorization", "content-type"]);
+    }
 }

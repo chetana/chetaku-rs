@@ -30,6 +30,8 @@ fx() { printf '{"ticket_key":"%s","at":"%s","from_status":"%s","to_status":"Reto
 ing "[$(fx DAI-6 X $B),$(fx DAI-6 Y $A)]" >/dev/null; w1=$(au DAI-6)
 ing "[$(fx DAI-7 Y $A),$(fx DAI-7 X $B)]" >/dev/null; w2=$(au DAI-7)
 chk "lot avec deux auteurs : le gagnant ne dépend pas de l'ordre du lot" "$w1" "$w2"
+chk "lot avec deux auteurs : le plus petit auteur gagne (départage croissant)" "$w1" "1/$A"
+chk "lot avec deux auteurs, autre ordre : le plus petit auteur gagne aussi" "$w2" "1/$A"
 # égalité d'instant : même auteur, deux from_status différents -> le plus petit gagne, quel que soit l'ordre du lot ; une relecture ne change jamais from_status
 fs() { psql -d $DB -tA -c "select from_status from board.ticket_status_event where ticket_key='$1'"; }
 ing "[$(fx DAI-8 Y $A),$(fx DAI-8 X $A)]" >/dev/null; ing "[$(fx DAI-9 X $A),$(fx DAI-9 Y $A)]" >/dev/null
