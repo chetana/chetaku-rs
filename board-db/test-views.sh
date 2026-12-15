@@ -33,6 +33,16 @@ psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0002_thread_closure_day.
 ok "0002 up : thread_closure_day présent" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='thread_closure_day'")" "1"
 psql -d board_down_test -q -c "insert into board.thread_closure_day(day,closures) values ('2026-12-15',7) on conflict (day) do update set closures=excluded.closures" -c "insert into board.thread_closure_day(day,closures) values ('2026-12-15',3) on conflict (day) do update set closures=excluded.closures" >/dev/null
 ok "0002 upsert écrase le jour" "$(psql -d board_down_test -tAc "select closures from board.thread_closure_day where day='2026-12-15'")" "3"
+# 0003 scope perso : colonnes ajoutées, historique copié sous author='', ventilation (day, author), rejeu sans effet, down qui somme.
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0003_scope_perso.sql" >/dev/null 2>&1
+ok "0003 up : mr_state.author + ticket.assignee + thread_closure_day.author présents" "$(psql -d board_down_test -tAc "select count(*) from information_schema.columns where table_schema='board' and ((table_name='mr_state' and column_name='author') or (table_name='ticket' and column_name='assignee') or (table_name='thread_closure_day' and column_name='author'))")" "3"
+ok "0003 copie : l'historique reste le total équipe (author='')" "$(psql -d board_down_test -tAc "select author || ':' || closures from board.thread_closure_day where day='2026-12-15'")" ":3"
+psql -d board_down_test -q -c "insert into board.thread_closure_day(day,closures,opens,author) values ('2026-12-15',2,5,'yin_c') on conflict (day,author) do update set closures=excluded.closures, opens=excluded.opens" >/dev/null
+ok "0003 ventilation : la ligne yin_c coexiste avec le total ''" "$(psql -d board_down_test -tAc "select count(*)||':'||sum(closures)||':'||sum(opens) from board.thread_closure_day where day='2026-12-15'")" "2:5:5"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0003_scope_perso.sql" >/dev/null 2>&1
+ok "0003 rejeu : idempotent, ventilation intacte" "$(psql -d board_down_test -tAc "select count(*)||':'||sum(closures) from board.thread_closure_day where day='2026-12-15'")" "2:5"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0003_scope_perso.down.sql" >/dev/null 2>&1
+ok "0003 down : colonnes retirées, jour sommé (3 + 2)" "$(psql -d board_down_test -tAc "select (select count(*) from information_schema.columns where table_schema='board' and column_name in ('author','assignee'))||':'||closures||':'||opens from board.thread_closure_day where day='2026-12-15'")" "0:5:5"
 psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0002_thread_closure_day.down.sql" >/dev/null 2>&1
 ok "0002 down : table retirée" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='thread_closure_day'")" "0"
 ok "0002 down laisse le schéma board" "$(psql -d board_down_test -tAc "select count(*) from pg_namespace where nspname='board'")" "1"

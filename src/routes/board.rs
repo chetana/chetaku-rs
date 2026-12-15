@@ -1,6 +1,7 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
 //! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures` et `GET /board/week-metrics`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! Les deux compteurs acceptent `?scope=me|team` (défaut `me`, voir `Scope`) et renvoient le scope servi.
 
 use axum::{
     extract::{DefaultBodyLimit, Query, State},
@@ -26,6 +27,16 @@ pub const MAX_BODY: usize = 1024 * 1024;
 const MAX_ROWS: usize = 5000;
 const MAX_CLOSURES_PER_DAY: i32 = 1_000_000;
 const CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Scope personnel (migration 0003) : les compteurs « me » ne comptent que ses MR et ses tickets.
+/// `ME_AUTHOR` = username GitLab ; `ME_ASSIGNEE` = nom affiché Jira de l'assigné courant.
+pub const ME_AUTHOR: &str = "yin_c";
+pub const ME_ASSIGNEE: &str = "Chetana YIN";
+
+/// Username GitLab raisonnable : 1 à 64 caractères parmi lettres, chiffres, `.`, `_`, `-`.
+fn username_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
 
 #[derive(Clone)]
 pub struct BoardState {
@@ -150,6 +161,8 @@ struct RawTicket {
     status_changed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     history_since: Option<NaiveDate>,
+    #[serde(default)]
+    assignee: Option<String>,
     observed_at: DateTime<Utc>,
     origin: String,
 }
@@ -200,6 +213,8 @@ struct RawMr {
     waiting_since: Option<DateTime<Utc>>,
     #[serde(default)]
     merged_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -229,6 +244,9 @@ struct RawItem {
 struct RawThreadClosure {
     day: NaiveDate,
     closures: i32,
+    /// Auteur de la MR du fil (username GitLab) ; '' = auteur inconnu ou total historique.
+    #[serde(default)]
+    author: String,
 }
 
 /// Fils résolvables créés ce jour-là (1re note résolvable, voir le collecteur). Même fenêtre
@@ -238,6 +256,9 @@ struct RawThreadClosure {
 struct RawThreadOpen {
     day: NaiveDate,
     opens: i32,
+    /// Même ventilation que RawThreadClosure.
+    #[serde(default)]
+    author: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -309,6 +330,11 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             return err("origin invalide (jira, jira_cache)");
         }
         t.status = clip(&t.status, 40);
+        // Assigné courant affiché par Jira : nettoyé comme un titre ; vide après nettoyage = non assigné (null propre).
+        if let Some(a) = t.assignee.as_deref() {
+            let c = clip(a, 120);
+            t.assignee = if c.trim().is_empty() { None } else { Some(c) };
+        }
     }
     for e in &mut p.ticket_events {
         if !ticket_key(&e.ticket_key) || e.from_status.is_empty() || e.to_status.is_empty() {
@@ -341,6 +367,9 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         if m.threads_open < 0 || m.threads_to_handle < 0 || m.versions.is_some_and(|v| v < 0) {
             return err("compteur négatif");
         }
+        if m.author.as_deref().is_some_and(|a| !username_ok(a)) {
+            return err("author invalide (username GitLab, ≤ 64 caractères)");
+        }
         opt_key(&m.ticket_key)?;
     }
     for i in &mut p.items {
@@ -360,13 +389,17 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         d.statut = d.statut.as_deref().map(|t| clip(t, 24));
     }
     {
+        // Ventilation par auteur (migration 0003) : le doublon interdit est (jour, auteur), pas le jour seul.
         let mut seen = std::collections::HashSet::new();
         for c in &p.thread_closures {
             if !(0..=MAX_CLOSURES_PER_DAY).contains(&c.closures) {
                 return err("thread_closure invalide (closures hors bornes)");
             }
-            if !seen.insert(c.day) {
-                return err("thread_closure invalide (jour en double)");
+            if !c.author.is_empty() && !username_ok(&c.author) {
+                return err("thread_closure invalide (author : username GitLab ou « »)");
+            }
+            if !seen.insert((c.day, c.author.clone())) {
+                return err("thread_closure invalide (jour et auteur en double)");
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -374,8 +407,11 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             if !(0..=MAX_CLOSURES_PER_DAY).contains(&c.opens) {
                 return err("thread_open invalide (opens hors bornes)");
             }
-            if !seen.insert(c.day) {
-                return err("thread_open invalide (jour en double)");
+            if !c.author.is_empty() && !username_ok(&c.author) {
+                return err("thread_open invalide (author : username GitLab ou « »)");
+            }
+            if !seen.insert((c.day, c.author.clone())) {
+                return err("thread_open invalide (jour et auteur en double)");
             }
         }
     }
@@ -402,14 +438,17 @@ const SQL_EPIC_REFS: &str = "INSERT INTO board.epic (epic_key)
         UNION SELECT x.epic_key FROM jsonb_to_recordset($1::jsonb->'decisions') AS x(epic_key text)
     ) r WHERE k IS NOT NULL ON CONFLICT (epic_key) DO NOTHING";
 
-const SQL_TICKETS: &str = "INSERT INTO board.ticket (ticket_key, epic_key, status, created_on, status_changed_at, history_since, observed_at, origin)
-    SELECT ticket_key, epic_key, status, created_on, status_changed_at, history_since, observed_at, origin
-    FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, epic_key text, status text, created_on date, status_changed_at timestamptz, history_since date, observed_at timestamptz, origin text)
+// assignee écrasé tel quel, NULL inclus : le collecteur Jira l'émet toujours (lot B, null propre si non
+// assigné) ; avant ce lot, la colonne est neuve, donc aucun écrasement de donnée déjà connue.
+const SQL_TICKETS: &str = "INSERT INTO board.ticket (ticket_key, epic_key, status, created_on, status_changed_at, history_since, assignee, observed_at, origin)
+    SELECT ticket_key, epic_key, status, created_on, status_changed_at, history_since, assignee, observed_at, origin
+    FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, epic_key text, status text, created_on date, status_changed_at timestamptz, history_since date, assignee text, observed_at timestamptz, origin text)
     ON CONFLICT (ticket_key) DO UPDATE SET
         epic_key = COALESCE(EXCLUDED.epic_key, board.ticket.epic_key), status = EXCLUDED.status,
         created_on = COALESCE(EXCLUDED.created_on, board.ticket.created_on),
         status_changed_at = COALESCE(EXCLUDED.status_changed_at, board.ticket.status_changed_at),
         history_since = COALESCE(EXCLUDED.history_since, board.ticket.history_since),
+        assignee = EXCLUDED.assignee,
         observed_at = EXCLUDED.observed_at, origin = EXCLUDED.origin";
 
 const SQL_EVENTS: &str = "INSERT INTO board.ticket_status_event (ticket_key, at, from_status, to_status)
@@ -424,11 +463,11 @@ const SQL_DAYS: &str = "INSERT INTO board.epic_day (day, epic_key, source, count
 
 // Historique par empreinte : une ligne n'est ajoutée que si l'état observé a changé depuis la dernière.
 const SQL_MRS: &str = "WITH n AS (
-        SELECT x.*, md5(concat_ws('|', state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at)) AS fp
+        SELECT x.*, md5(concat_ws('|', state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at, author)) AS fp
         FROM jsonb_to_recordset($1::jsonb) AS x(mr_iid int, observed_at timestamptz, state text, head_sha text, pipeline text, draft boolean, approved boolean,
-             threads_open int, threads_to_handle int, versions int, ticket_key text, waiting_role text, waiting_since timestamptz, merged_at timestamptz))
-    INSERT INTO board.mr_state (mr_iid, observed_at, state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at, fingerprint)
-    SELECT mr_iid, observed_at, state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at, fp FROM n
+             threads_open int, threads_to_handle int, versions int, ticket_key text, waiting_role text, waiting_since timestamptz, merged_at timestamptz, author text))
+    INSERT INTO board.mr_state (mr_iid, observed_at, state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at, author, fingerprint)
+    SELECT mr_iid, observed_at, state, head_sha, pipeline, draft, approved, threads_open, threads_to_handle, versions, ticket_key, waiting_role, waiting_since, merged_at, author, fp FROM n
     WHERE NOT EXISTS (SELECT 1 FROM (SELECT fingerprint FROM board.mr_state m WHERE m.mr_iid = n.mr_iid ORDER BY id DESC LIMIT 1) l WHERE l.fingerprint = n.fp)";
 
 const SQL_ITEMS: &str = "INSERT INTO board.item (item_no, status, title, owner_role, created_at, closed_at, last_activity_at, epic_key)
@@ -443,17 +482,18 @@ const SQL_DECISIONS: &str = "INSERT INTO board.decision (line_hash, decided_on, 
     FROM jsonb_to_recordset($1::jsonb) AS x(line_hash text, decided_on date, item_no int, sujet text, statut text, epic_key text, mr_iid int)
     ON CONFLICT (line_hash) DO NOTHING";
 
-// Compteur par jour, valeur absolue de la fenêtre envoyée par le collecteur (zéros inclus) : écrase, n'additionne jamais.
-const SQL_THREAD_CLOSURES: &str = "INSERT INTO board.thread_closure_day (day, closures, updated_at)
-    SELECT day, closures, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, closures int)
-    ON CONFLICT (day) DO UPDATE SET closures = EXCLUDED.closures, updated_at = now()";
+// Compteur par jour et par auteur, valeur absolue de la fenêtre envoyée par le collecteur (zéros
+// inclus) : écrase, n'additionne jamais. Conflit porté par (day, author) depuis la migration 0003.
+const SQL_THREAD_CLOSURES: &str = "INSERT INTO board.thread_closure_day (day, closures, author, updated_at)
+    SELECT day, closures, COALESCE(author, ''), now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, closures int, author text)
+    ON CONFLICT (day, author) DO UPDATE SET closures = EXCLUDED.closures, updated_at = now()";
 
 // closures=0 dans la ligne proposée : la colonne est NOT NULL sans défaut, Postgres la
 // vérifie sur la ligne proposée même quand le conflit part en DO UPDATE (vu en prod le
 // 15/12 : ingest 500 dès la réémission de thread_opens). En conflit, closures n'est pas touché.
-const SQL_THREAD_OPENS: &str = "INSERT INTO board.thread_closure_day (day, closures, opens, updated_at)
-    SELECT day, 0, opens, now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, opens int)
-    ON CONFLICT (day) DO UPDATE SET opens = EXCLUDED.opens, updated_at = now()";
+const SQL_THREAD_OPENS: &str = "INSERT INTO board.thread_closure_day (day, closures, opens, author, updated_at)
+    SELECT day, 0, opens, COALESCE(author, ''), now() FROM jsonb_to_recordset($1::jsonb) AS x(day date, opens int, author text)
+    ON CONFLICT (day, author) DO UPDATE SET opens = EXCLUDED.opens, updated_at = now()";
 
 // last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
 const SQL_SOURCE: &str = "INSERT INTO board.source_state (source, status, last_ok_at, last_attempt_at, data_as_of, error_class, every_seconds, rows_written)
@@ -734,10 +774,36 @@ async fn week(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Va
 // la dernière mise à jour du fil (le collecteur documente l'approximation : GitLab
 // n'expose pas `resolved_at`). Fenêtre remplie à zéro, `total_7d` = somme des 7 derniers jours.
 
+/// Périmètre des compteurs : `me` (ses MR, ses tickets) ou `team` (tout le monde, comportement historique).
+/// Défaut `me` ; toute valeur autre que `team` explicite retombe sur `me` (jamais de 400 sur ce paramètre).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Me,
+    Team,
+}
+
+impl Scope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Scope::Me => "me",
+            Scope::Team => "team",
+        }
+    }
+}
+
+pub fn parse_scope(raw: Option<&str>) -> Scope {
+    match raw {
+        Some("team") => Scope::Team,
+        _ => Scope::Me,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ThreadClosuresParams {
     #[serde(default)]
     days: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// Fenêtre demandée bornée 1..60, défaut 14 (même clamping silencieux que runs::clamp_limit).
@@ -745,7 +811,7 @@ pub fn clamp_days(raw: Option<&str>) -> i64 {
     raw.and_then(|s| s.parse::<i64>().ok()).unwrap_or(14).clamp(1, 60)
 }
 
-pub fn assemble_thread_closures(today: NaiveDate, rows: &[(NaiveDate, i32)], days: i64) -> Value {
+pub fn assemble_thread_closures(today: NaiveDate, rows: &[(NaiveDate, i32)], days: i64, scope: Scope) -> Value {
     use std::collections::BTreeMap;
     let by_day: BTreeMap<NaiveDate, i32> = rows.iter().copied().collect();
     let start = today - chrono::Duration::days(days - 1);
@@ -759,6 +825,7 @@ pub fn assemble_thread_closures(today: NaiveDate, rows: &[(NaiveDate, i32)], day
     let total_window: i64 = window.iter().map(|(_, n)| i64::from(*n)).sum();
     json!({
         "schema_version": 1,
+        "scope": scope.as_str(),
         "window_days": days,
         "days": window.iter().map(|(d, n)| json!({ "day": d.to_string(), "closures": n })).collect::<Vec<_>>(),
         "total_7d": total_7d,
@@ -774,17 +841,33 @@ async fn thread_closures(
     guard_jwt(&headers).await?;
     let pool = pool_of(&s)?;
     let days = clamp_days(params.days.as_deref());
+    let scope = parse_scope(params.scope.as_deref());
     let today = Utc::now().with_timezone(&Paris).date_naive();
     let start = today - chrono::Duration::days(days - 1);
     // Pas de cache 10 s comme les autres lectures : la fenêtre varie avec `days`, la requête est triviale.
-    let rows: Vec<(NaiveDate, i32)> = sqlx::query_as(
-        "SELECT day, closures FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 ORDER BY day",
-    )
-    .bind(start)
-    .bind(today)
-    .fetch_all(pool)
-    .await?;
-    Ok(Json(with_server_time(assemble_thread_closures(today, &rows, days))))
+    // Équipe = somme de toutes les ventilations (author='' historique inclus) ; perso = ses seules MR.
+    let rows: Vec<(NaiveDate, i32)> = match scope {
+        Scope::Team => {
+            sqlx::query_as(
+                "SELECT day, sum(closures)::int FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 GROUP BY day ORDER BY day",
+            )
+            .bind(start)
+            .bind(today)
+            .fetch_all(pool)
+            .await?
+        }
+        Scope::Me => {
+            sqlx::query_as(
+                "SELECT day, sum(closures)::int FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 AND author = $3 GROUP BY day ORDER BY day",
+            )
+            .bind(start)
+            .bind(today)
+            .bind(ME_AUTHOR)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    Ok(Json(with_server_time(assemble_thread_closures(today, &rows, days, scope))))
 }
 
 // ── compteurs quotidiens de la page Semaine ───────────────────────────────────
@@ -805,6 +888,7 @@ pub fn assemble_week_metrics(
     merged: &[(NaiveDate, i32)],
     livre: &[(NaiveDate, i32)],
     retours: &[(NaiveDate, i32)],
+    scope: Scope,
 ) -> Value {
     use std::collections::BTreeMap;
     let fmap: BTreeMap<NaiveDate, (i32, i32)> = fermes.iter().map(|(d, c, o)| (*d, (*c, *o))).collect();
@@ -832,33 +916,70 @@ pub fn assemble_week_metrics(
         .collect();
     json!({
         "schema_version": 1,
+        "scope": scope.as_str(),
         "days": rows,
         "totals": { "closures": tot[0], "ouverts": tot[1], "merged": tot[2], "livre_termine": tot[3], "retours": tot[4] },
     })
 }
 
-const SQL_WM_FERMES: &str = "SELECT day, closures, opens FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 ORDER BY day";
+#[derive(Debug, Deserialize)]
+struct WeekMetricsParams {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+// Équipe : somme de toutes les ventilations par auteur (author='' historique inclus), comportement historique.
+// Perso (`me`) : fils des seules MR de ME_AUTHOR ; MR fusionnées de ce même auteur. Pour les tickets,
+// l'attribution passe par l'assigné COURANT (`board.ticket.assignee` joint sur l'événement) : approximation
+// assumée — l'historique des réassignations n'est pas stocké, un événement passé est attribué à qui tient
+// le ticket aujourd'hui. Un ticket sans ligne `board.ticket` (ou sans assigné) ne compte pas en scope perso.
+const SQL_WM_FERMES: &str = "SELECT day, sum(closures)::int, sum(opens)::int FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 GROUP BY day ORDER BY day";
+const SQL_WM_FERMES_ME: &str = "SELECT day, sum(closures)::int, sum(opens)::int FROM board.thread_closure_day WHERE day >= $1 AND day <= $2 AND author = $3 GROUP BY day ORDER BY day";
 const SQL_WM_MERGED: &str = "SELECT (merged_at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT mr_iid)::int AS n
     FROM board.mr_state WHERE state = 'merged' AND merged_at IS NOT NULL
+      AND (merged_at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+const SQL_WM_MERGED_ME: &str = "SELECT (merged_at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT mr_iid)::int AS n
+    FROM board.mr_state WHERE state = 'merged' AND merged_at IS NOT NULL AND author = $3
       AND (merged_at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
 const SQL_WM_LIVRE: &str = "SELECT (at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT ticket_key)::int AS n
     FROM board.ticket_status_event WHERE board.bucket(to_status) IN ('Livré (Dev)', 'Terminé')
       AND (at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+const SQL_WM_LIVRE_ME: &str = "SELECT (e.at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT e.ticket_key)::int AS n
+    FROM board.ticket_status_event e JOIN board.ticket t ON t.ticket_key = e.ticket_key
+    WHERE board.bucket(e.to_status) IN ('Livré (Dev)', 'Terminé') AND t.assignee = $3
+      AND (e.at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
 const SQL_WM_RETOURS: &str = "SELECT (at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT ticket_key)::int AS n
     FROM board.ticket_status_event WHERE board.bucket(to_status) = 'Retour recette'
       AND (at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
+const SQL_WM_RETOURS_ME: &str = "SELECT (e.at AT TIME ZONE 'Europe/Paris')::date AS day, count(DISTINCT e.ticket_key)::int AS n
+    FROM board.ticket_status_event e JOIN board.ticket t ON t.ticket_key = e.ticket_key
+    WHERE board.bucket(e.to_status) = 'Retour recette' AND t.assignee = $3
+      AND (e.at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY day ORDER BY day";
 
-async fn week_metrics(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Value>, AppError> {
+async fn week_metrics(State(s): State<BoardState>, headers: HeaderMap, Query(params): Query<WeekMetricsParams>) -> Result<Json<Value>, AppError> {
     guard_jwt(&headers).await?;
     let pool = pool_of(&s)?;
+    let scope = parse_scope(params.scope.as_deref());
     let today = Utc::now().with_timezone(&Paris).date_naive();
     let days = week_days(today);
     let (start, end) = (days[0], *days.last().unwrap());
-    let fermes: Vec<(NaiveDate, i32, i32)> = sqlx::query_as(SQL_WM_FERMES).bind(start).bind(end).fetch_all(pool).await?;
-    let merged: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_MERGED).bind(start).bind(end).fetch_all(pool).await?;
-    let livre: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_LIVRE).bind(start).bind(end).fetch_all(pool).await?;
-    let retours: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_RETOURS).bind(start).bind(end).fetch_all(pool).await?;
-    Ok(Json(with_server_time(assemble_week_metrics(today, &fermes, &merged, &livre, &retours))))
+    let (fermes, merged, livre, retours): (Vec<(NaiveDate, i32, i32)>, Vec<(NaiveDate, i32)>, Vec<(NaiveDate, i32)>, Vec<(NaiveDate, i32)>) = match scope {
+        Scope::Team => {
+            let fermes: Vec<(NaiveDate, i32, i32)> = sqlx::query_as(SQL_WM_FERMES).bind(start).bind(end).fetch_all(pool).await?;
+            let merged: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_MERGED).bind(start).bind(end).fetch_all(pool).await?;
+            let livre: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_LIVRE).bind(start).bind(end).fetch_all(pool).await?;
+            let retours: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_RETOURS).bind(start).bind(end).fetch_all(pool).await?;
+            (fermes, merged, livre, retours)
+        }
+        Scope::Me => {
+            let fermes: Vec<(NaiveDate, i32, i32)> = sqlx::query_as(SQL_WM_FERMES_ME).bind(start).bind(end).bind(ME_AUTHOR).fetch_all(pool).await?;
+            let merged: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_MERGED_ME).bind(start).bind(end).bind(ME_AUTHOR).fetch_all(pool).await?;
+            let livre: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_LIVRE_ME).bind(start).bind(end).bind(ME_ASSIGNEE).fetch_all(pool).await?;
+            let retours: Vec<(NaiveDate, i32)> = sqlx::query_as(SQL_WM_RETOURS_ME).bind(start).bind(end).bind(ME_ASSIGNEE).fetch_all(pool).await?;
+            (fermes, merged, livre, retours)
+        }
+    };
+    Ok(Json(with_server_time(assemble_week_metrics(today, &fermes, &merged, &livre, &retours, scope))))
 }
 
 #[cfg(test)]
@@ -974,7 +1095,7 @@ mod tests {
     #[test]
     fn serie_thread_closures_zero_remplie_totaux_et_hors_fenetre_ignores() {
         let rows = vec![(d("2026-12-14"), 3), (d("2026-12-09"), 5), (d("2026-12-05"), 4), (d("2026-11-01"), 99)];
-        let v = assemble_thread_closures(d("2026-12-15"), &rows, 14);
+        let v = assemble_thread_closures(d("2026-12-15"), &rows, 14, Scope::Team);
         let days = v["days"].as_array().unwrap();
         assert_eq!(days.len(), 14);
         assert_eq!(days[0], json!({ "day": "2026-12-02", "closures": 0 }));
@@ -984,7 +1105,7 @@ mod tests {
         assert_eq!(v["total_7d"], 8); // 09/12 (5) + 14/12 (3) ; le 05/12 est hors des 7 derniers jours
         assert_eq!(v["total_window"], 12); // le 01/11 est hors fenêtre
         // Fenêtre d'un jour : seul aujourd'hui compte.
-        let v1 = assemble_thread_closures(d("2026-12-15"), &rows, 1);
+        let v1 = assemble_thread_closures(d("2026-12-15"), &rows, 1, Scope::Team);
         assert_eq!(v1["days"], json!([{ "day": "2026-12-15", "closures": 0 }]));
         assert_eq!(v1["total_7d"], 0);
     }
@@ -996,7 +1117,7 @@ mod tests {
         let merged = vec![(d("2026-12-14"), 2)];
         let livre = vec![(d("2026-12-14"), 1), (d("2026-12-15"), 3)];
         let retours = vec![(d("2026-12-10"), 1)];
-        let v = assemble_week_metrics(d("2026-12-15"), &fermes, &merged, &livre, &retours);
+        let v = assemble_week_metrics(d("2026-12-15"), &fermes, &merged, &livre, &retours, Scope::Team);
         let days = v["days"].as_array().unwrap();
         assert_eq!(days.len(), 5);
         assert_eq!(days[0], json!({ "date": "2026-12-09", "label": "mer. 09/12", "closures": 5, "ouverts": 4, "merged": 0, "livre_termine": 0, "retours": 0 }));
@@ -1004,6 +1125,106 @@ mod tests {
         assert_eq!(days[4], json!({ "date": "2026-12-15", "label": "mar. 15/12", "closures": 7, "ouverts": 3, "merged": 0, "livre_termine": 3, "retours": 0 }));
         // Le 08/12 est hors fenêtre : ni ligne ni total.
         assert_eq!(v["totals"], json!({ "closures": 12, "ouverts": 7, "merged": 2, "livre_termine": 4, "retours": 1 }));
+    }
+
+    // ── scope perso (migration 0003) ──
+
+    #[test]
+    fn scope_defaut_me_team_seulement_sur_la_valeur_explicite() {
+        assert_eq!(parse_scope(None), Scope::Me);
+        assert_eq!(parse_scope(Some("me")), Scope::Me);
+        assert_eq!(parse_scope(Some("team")), Scope::Team);
+        // Valeur inconnue ou casse différente : repli silencieux sur `me`, jamais d'erreur.
+        assert_eq!(parse_scope(Some("ME")), Scope::Me);
+        assert_eq!(parse_scope(Some("equipe")), Scope::Me);
+        assert_eq!(parse_scope(Some("")), Scope::Me);
+        assert_eq!(Scope::Me.as_str(), "me");
+        assert_eq!(Scope::Team.as_str(), "team");
+    }
+
+    #[test]
+    fn ingest_sans_champs_scope_reste_le_comportement_v93() {
+        // Payloads des collecteurs actuels (avant le lot B) : aucun champ scope, acceptés tels quels.
+        let c = validate(&base(json!({
+            "tickets": [{ "ticket_key": "DAI-1350", "status": "En cours", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" }],
+            "mrs": [{ "mr_iid": 1883, "observed_at": "2026-12-14T10:00:00Z", "state": "opened" }],
+            "thread_closures": [{ "day": "2026-12-15", "closures": 7 }],
+            "thread_opens": [{ "day": "2026-12-15", "opens": 4 }],
+        })))
+        .unwrap();
+        assert_eq!(c.rows["tickets"][0]["assignee"], Value::Null);
+        assert_eq!(c.rows["mrs"][0]["author"], Value::Null);
+        assert_eq!(c.rows["thread_closures"][0]["author"], "");
+        assert_eq!(c.rows["thread_opens"][0]["author"], "");
+    }
+
+    #[test]
+    fn ingest_scope_personnel_accepte_et_ventile_par_auteur() {
+        let c = validate(&base(json!({
+            "tickets": [{ "ticket_key": "DAI-1350", "status": "En cours", "assignee": "Chetana YIN", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" }],
+            "mrs": [{ "mr_iid": 1883, "observed_at": "2026-12-14T10:00:00Z", "state": "merged", "author": "yin_c" }],
+            "thread_closures": [
+                { "day": "2026-12-15", "closures": 3, "author": "yin_c" },
+                { "day": "2026-12-15", "closures": 5, "author": "kevin.tang2" },
+                { "day": "2026-12-15", "closures": 1 },
+            ],
+            "thread_opens": [{ "day": "2026-12-15", "opens": 2, "author": "yin_c" }],
+        })))
+        .unwrap();
+        assert_eq!(c.rows["tickets"][0]["assignee"], "Chetana YIN");
+        assert_eq!(c.rows["mrs"][0]["author"], "yin_c");
+        // Même jour, trois auteurs : aucune collision, le total compte les trois lignes (1 ticket + 1 MR + 3 fermetures + 1 ouverture).
+        assert_eq!(c.total, 6);
+    }
+
+    #[test]
+    fn ingest_scope_refuse_doublon_jour_auteur_et_usernames_illisibles() {
+        // Doublon (jour, auteur) refusé ; même jour sous un autre auteur accepté.
+        assert!(validate(&base(json!({
+            "thread_closures": [{ "day": "2026-12-15", "closures": 1, "author": "yin_c" }, { "day": "2026-12-15", "closures": 2, "author": "yin_c" }],
+        })))
+        .is_err());
+        assert!(validate(&base(json!({
+            "thread_opens": [{ "day": "2026-12-15", "opens": 1, "author": "yin_c" }, { "day": "2026-12-15", "opens": 2, "author": "yin_c" }],
+        })))
+        .is_err());
+        assert!(validate(&base(json!({ "mrs": [{ "mr_iid": 1, "observed_at": "2026-12-14T10:00:00Z", "state": "opened", "author": "yin c" }] }))).is_err());
+        assert!(validate(&base(json!({ "mrs": [{ "mr_iid": 1, "observed_at": "2026-12-14T10:00:00Z", "state": "opened", "author": "" }] }))).is_err());
+        assert!(validate(&base(json!({ "thread_closures": [{ "day": "2026-12-15", "closures": 1, "author": "a;b" }] }))).is_err());
+        assert!(validate(&base(json!({ "thread_opens": [{ "day": "2026-12-15", "opens": 1, "author": &"x".repeat(65) }] }))).is_err());
+    }
+
+    #[test]
+    fn assignee_vide_ou_non_imprimable_devient_null_propre() {
+        let c = validate(&base(json!({
+            "tickets": [
+                { "ticket_key": "DAI-1350", "status": "En cours", "assignee": "", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+                { "ticket_key": "DAI-1351", "status": "En cours", "assignee": "\u{0007}", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+                { "ticket_key": "DAI-1352", "status": "En cours", "assignee": null, "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+            ],
+        })))
+        .unwrap();
+        assert!(c.rows["tickets"].as_array().unwrap().iter().all(|t| t["assignee"] == Value::Null));
+    }
+
+    #[test]
+    fn compteurs_renvoient_le_scope_servi_et_requetes_me_filtrees() {
+        // Le front s'appuie sur ce champ pour repérer une API pré-scope (qui ignore ?scope=).
+        let v = assemble_thread_closures(d("2026-12-15"), &[], 14, Scope::Me);
+        assert_eq!(v["scope"], "me");
+        let w = assemble_week_metrics(d("2026-12-15"), &[], &[], &[], &[], Scope::Team);
+        assert_eq!(w["scope"], "team");
+        // Les requêtes perso filtrent sur l'auteur / l'assigné courant ; les requêtes équipe somment tout.
+        assert!(SQL_WM_FERMES_ME.contains("author = $3"));
+        assert!(SQL_WM_MERGED_ME.contains("author = $3"));
+        assert!(SQL_WM_LIVRE_ME.contains("assignee = $3") && SQL_WM_LIVRE_ME.contains("JOIN board.ticket"));
+        assert!(SQL_WM_RETOURS_ME.contains("assignee = $3"));
+        assert!(SQL_WM_FERMES.contains("sum(closures)") && !SQL_WM_FERMES.contains("author"));
+        assert!(SQL_WM_LIVRE.contains("ticket_status_event") && !SQL_WM_LIVRE.contains("assignee"));
+        // Les upserts portent (day, author) et les entrées complètes portent la colonne.
+        assert!(SQL_THREAD_CLOSURES.contains("ON CONFLICT (day, author)"));
+        assert!(SQL_THREAD_OPENS.contains("ON CONFLICT (day, author)"));
+        assert!(SQL_MRS.contains("author") && SQL_TICKETS.contains("assignee"));
     }
 
     // ── page Semaine ──
