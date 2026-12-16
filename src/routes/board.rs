@@ -1,16 +1,17 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
 //! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures`, `GET /board/week-metrics`,
-//! `GET /board/conso`, `GET /board/quality` et `GET /board/corrections-ia`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! `GET /board/conso`, `GET /board/quality`, `GET /board/corrections-ia` et `GET /board/sql-sessions`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 //! Les deux compteurs acceptent `?scope=me|team` (défaut `me`, voir `Scope`) et renvoient le scope servi.
 //! Conso : agrégats quotidiens par famille (migration 0004), écrit = entrée hors cache_read + sortie.
 
 use axum::{
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method},
     routing::{get, post},
     Json, Router,
 };
+use uuid::Uuid;
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc, Weekday};
 use chrono_tz::Europe::Paris;
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,8 @@ fn router_with(state: BoardState) -> Router<PgPool> {
         .route("/board/conso", get(conso))
         .route("/board/quality", get(quality))
         .route("/board/corrections-ia", get(corrections_ia))
+        .route("/board/sql-sessions", get(sql_sessions_list).post(ingest_sql_sessions).layer(DefaultBodyLimit::max(MAX_BODY)))
+        .route("/board/sql-sessions/{session_id}", get(sql_session_detail))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -364,6 +367,32 @@ struct RawCorrectionDay {
     feature: String,
     metric: String,
     value: i64,
+}
+
+/// Session psql locale capturée par le wrapper devsql (migration 0008). Aucun secret n'y transite :
+/// le wrapper masque mots de passe d'URL/`PASSWORD '…'`/`\password` avant l'envoi, et le jeton n'est que dans l'en-tête.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawSqlConnection {
+    host: String,
+    port: i32,
+    database: String,
+    user: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct RawSqlSession {
+    session_id: Uuid,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    intent: String,
+    connection: RawSqlConnection,
+    exit_code: i32,
+    #[serde(default)]
+    psql_version: Option<String>,
+    #[serde(default)]
+    queries: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1863,6 +1892,318 @@ async fn corrections_ia(State(s): State<BoardState>, headers: HeaderMap, Query(p
     Ok(Json(with_server_time(assemble_corrections(today, start, &rows, measured_from))))
 }
 
+// ── requêtes SQL locales (section « Requêtes en local », wrapper devsql, migration 0008) ─────
+// Écriture : POST /board/sql-sessions, jeton x-board-token du collecteur (BOARD_INGEST_TOKEN jamais public).
+// Lecture : GET /board/sql-sessions et /board/sql-sessions/{id}, JWT Logto + liste blanche uniquement.
+// Idempotence : session_id UUID clé primaire, un renvoi du même spool est ignoré (ON CONFLICT DO NOTHING),
+// ni doublon ni écrasement. raw conserve le JSON nettoyé du wrapper ; les requêtes sont ordonnées par seq.
+
+const MAX_SQL_QUERIES: usize = 5000;
+const MAX_SQL_QUERY_CHARS: usize = 100_000;
+
+fn sql_label(raw: &str, max: usize) -> Option<String> {
+    let c = clip(raw.trim(), max);
+    let t = c.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+/// Accepte un objet session, un tableau de sessions ou du JSONL (une session par ligne non vide).
+pub fn parse_sql_batch(body: &[u8]) -> Result<Vec<RawSqlSession>, String> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return err("corps vide");
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        let items = match &v {
+            Value::Array(a) => a.clone(),
+            Value::Object(_) => vec![v.clone()],
+            _ => return err("JSON attendu : objet, tableau ou JSONL"),
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let s: RawSqlSession = serde_json::from_value(it).map_err(|e| format!("session invalide: {e}"))?;
+            out.push(s);
+        }
+        return Ok(out);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| "UTF-8 invalide".to_string())?;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let s: RawSqlSession = serde_json::from_str(line).map_err(|e| format!("JSONL ligne {}: {e}", i + 1))?;
+        out.push(s);
+    }
+    if out.is_empty() {
+        return err("aucune session");
+    }
+    Ok(out)
+}
+
+pub fn validate_sql_session(mut s: RawSqlSession) -> Result<RawSqlSession, String> {
+    if s.ended_at < s.started_at {
+        return err("ended_at avant started_at");
+    }
+    s.intent = sql_label(&s.intent, 500).ok_or_else(|| "intent vide".to_string())?;
+    s.connection.host = sql_label(&s.connection.host, 255).ok_or_else(|| "host vide".to_string())?;
+    s.connection.database = sql_label(&s.connection.database, 128).ok_or_else(|| "database vide".to_string())?;
+    s.connection.user = sql_label(&s.connection.user, 128).ok_or_else(|| "user vide".to_string())?;
+    if !(1..=65535).contains(&s.connection.port) {
+        return err("port hors bornes (1 à 65535)");
+    }
+    s.psql_version = s.psql_version.as_deref().and_then(|v| sql_label(v, 64));
+    if s.queries.len() > MAX_SQL_QUERIES {
+        return err("trop de requêtes (≤ 5000)");
+    }
+    let mut queries = Vec::with_capacity(s.queries.len());
+    for q in s.queries.drain(..) {
+        if q.contains('\0') {
+            return err("requête avec caractère NUL");
+        }
+        if q.chars().count() > MAX_SQL_QUERY_CHARS {
+            return err("requête trop longue (≤ 100000 caractères)");
+        }
+        if !q.trim().is_empty() {
+            queries.push(q);
+        }
+    }
+    s.queries = queries;
+    Ok(s)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct SqlSessionRow {
+    session_id: Uuid,
+    started_at: DateTime<Utc>,
+    ended_at: DateTime<Utc>,
+    intent: String,
+    host: String,
+    port: i32,
+    database: String,
+    db_user: String,
+    exit_code: i32,
+    psql_version: Option<String>,
+    queries_count: i32,
+    received_at: DateTime<Utc>,
+}
+
+fn sql_session_json(r: &SqlSessionRow) -> Value {
+    json!({
+        "session_id": r.session_id.to_string(),
+        "started_at": r.started_at,
+        "ended_at": r.ended_at,
+        "intent": r.intent,
+        "host": r.host,
+        "port": r.port,
+        "database": r.database,
+        "user": r.db_user,
+        "exit_code": r.exit_code,
+        "psql_version": r.psql_version,
+        "query_count": r.queries_count,
+        "received_at": r.received_at,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct SqlSessionsParams {
+    #[serde(default)]
+    days: Option<String>,
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    intent: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<String>,
+    #[serde(default)]
+    database: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default, alias = "search")]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<String>,
+    #[serde(default)]
+    offset: Option<String>,
+}
+
+fn sql_opt_param(raw: &Option<String>, max: usize) -> Option<String> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(max).collect())
+}
+
+/// Borne de période : date `AAAA-MM-JJ` (début de journée UTC, ou fin de journée pour `to`) ou RFC3339.
+fn parse_sql_bound(raw: &str, end: bool) -> Result<DateTime<Utc>, String> {
+    if let Ok(d) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let time = if end {
+            chrono::NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999).ok_or_else(|| "borne invalide".to_string())?
+        } else {
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).ok_or_else(|| "borne invalide".to_string())?
+        };
+        return Ok(Utc.from_utc_datetime(&d.and_time(time)));
+    }
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&Utc))
+        .map_err(|_| format!("borne de date invalide: {raw} (AAAA-MM-JJ ou RFC3339)"))
+}
+
+fn sql_period(params: &SqlSessionsParams, now: DateTime<Utc>) -> Result<(DateTime<Utc>, Option<DateTime<Utc>>), String> {
+    let from_raw = params.from.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let to_raw = params.to.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let days = params.days.as_deref().and_then(|s| s.parse::<i64>().ok()).map(|n| n.clamp(1, 365)).unwrap_or(30);
+    let from = match from_raw {
+        Some(s) => Some(parse_sql_bound(s, false)?),
+        None => None,
+    };
+    let to = match to_raw {
+        Some(s) => Some(parse_sql_bound(s, true)?),
+        None => None,
+    };
+    let start = from.unwrap_or_else(|| now - chrono::Duration::days(days));
+    if let Some(e) = to {
+        if e < start {
+            return err("borne `to` avant `from`");
+        }
+    }
+    Ok((start, to))
+}
+
+const SQL_SQL_INSERT_SESSION: &str = "INSERT INTO board.sql_session
+    (session_id, started_at, ended_at, intent, host, port, database, db_user, exit_code, psql_version, queries_count, raw)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+    ON CONFLICT (session_id) DO NOTHING RETURNING session_id";
+const SQL_SQL_INSERT_QUERY: &str = "INSERT INTO board.sql_query (session_id, seq, query)
+    VALUES ($1,$2,$3) ON CONFLICT (session_id, seq) DO NOTHING";
+const SQL_SQL_SESSION_COLS: &str = "s.session_id, s.started_at, s.ended_at, s.intent, s.host, s.port, s.database, s.db_user, s.exit_code, s.psql_version, s.queries_count, s.received_at";
+const SQL_SQL_SESSION_FILTERS: &str = "FROM board.sql_session s
+    WHERE s.started_at >= $1
+      AND ($2::timestamptz IS NULL OR s.started_at <= $2)
+      AND ($3::text IS NULL OR position(lower($3) in lower(s.intent)) > 0)
+      AND ($4::text IS NULL OR s.host = $4)
+      AND ($5::int IS NULL OR s.port = $5)
+      AND ($6::text IS NULL OR s.database = $6)
+      AND ($7::text IS NULL OR s.db_user = $7)
+      AND ($8::text IS NULL OR EXISTS (SELECT 1 FROM board.sql_query q WHERE q.session_id = s.session_id AND position(lower($8) in lower(q.query)) > 0))";
+
+async fn ingest_sql_sessions(State(s): State<BoardState>, headers: HeaderMap, body: axum::body::Bytes) -> Result<Json<Value>, AppError> {
+    let given = headers.get("x-board-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !token_ok(s.ingest_token.as_deref(), given) {
+        return Err(AppError::NotFound);
+    }
+    let pool = pool_of(&s)?;
+    let batch = parse_sql_batch(&body).map_err(AppError::Validation)?;
+    if batch.is_empty() {
+        return Err(AppError::Validation("aucune session".into()));
+    }
+    let mut clean = Vec::with_capacity(batch.len());
+    for raw in batch {
+        clean.push(validate_sql_session(raw).map_err(AppError::Validation)?);
+    }
+    let mut tx = pool.begin().await?;
+    let mut inserted = 0i64;
+    let mut duplicates = 0i64;
+    for sess in &clean {
+        let raw_json = serde_json::to_value(sess).unwrap_or(Value::Null);
+        let inserted_row: Option<(Uuid,)> = sqlx::query_as(SQL_SQL_INSERT_SESSION)
+            .bind(sess.session_id)
+            .bind(sess.started_at)
+            .bind(sess.ended_at)
+            .bind(&sess.intent)
+            .bind(&sess.connection.host)
+            .bind(sess.connection.port)
+            .bind(&sess.connection.database)
+            .bind(&sess.connection.user)
+            .bind(sess.exit_code)
+            .bind(&sess.psql_version)
+            .bind(sess.queries.len() as i32)
+            .bind(&raw_json)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if inserted_row.is_some() {
+            inserted += 1;
+            for (seq, query) in sess.queries.iter().enumerate() {
+                sqlx::query(SQL_SQL_INSERT_QUERY)
+                    .bind(sess.session_id)
+                    .bind(seq as i32)
+                    .bind(query)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        } else {
+            duplicates += 1;
+        }
+    }
+    tx.commit().await?;
+    Ok(Json(json!({ "received": clean.len(), "inserted": inserted, "duplicates": duplicates })))
+}
+
+async fn sql_sessions_list_impl(state: &BoardState, params: SqlSessionsParams) -> Result<Json<Value>, AppError> {
+    let pool = pool_of(state)?;
+    let (start, to) = sql_period(&params, Utc::now()).map_err(AppError::Validation)?;
+    let intent = sql_opt_param(&params.intent, 500);
+    let host = sql_opt_param(&params.host, 255);
+    let database = sql_opt_param(&params.database, 128);
+    let user = sql_opt_param(&params.user, 128);
+    let q = sql_opt_param(&params.q, 200);
+    let port = match params.port.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(s.parse::<i32>().map_err(|_| AppError::Validation("port invalide (entier attendu)".into()))?),
+        None => None,
+    };
+    let limit = params.limit.as_deref().and_then(|s| s.parse::<i64>().ok()).unwrap_or(50).clamp(1, 200);
+    let offset = params.offset.as_deref().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0).clamp(0, 1_000_000);
+    let count_sql = format!("SELECT count(*)::bigint {SQL_SQL_SESSION_FILTERS}");
+    let list_sql = format!("SELECT {SQL_SQL_SESSION_COLS} {SQL_SQL_SESSION_FILTERS} ORDER BY s.started_at DESC, s.session_id LIMIT $9 OFFSET $10");
+    let (total,): (i64,) = sqlx::query_as(&count_sql)
+        .bind(start).bind(to).bind(intent.as_deref()).bind(host.as_deref()).bind(port)
+        .bind(database.as_deref()).bind(user.as_deref()).bind(q.as_deref())
+        .fetch_one(pool).await?;
+    let rows: Vec<SqlSessionRow> = sqlx::query_as(&list_sql)
+        .bind(start).bind(to).bind(intent.as_deref()).bind(host.as_deref()).bind(port)
+        .bind(database.as_deref()).bind(user.as_deref()).bind(q.as_deref())
+        .bind(limit).bind(offset)
+        .fetch_all(pool).await?;
+    let sessions: Vec<Value> = rows.iter().map(sql_session_json).collect();
+    Ok(Json(json!({
+        "schema_version": 1,
+        "server_time": Utc::now(),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "sessions": sessions,
+    })))
+}
+
+async fn sql_session_detail_impl(state: &BoardState, id: &str) -> Result<Json<Value>, AppError> {
+    let pool = pool_of(state)?;
+    let id = Uuid::parse_str(id.trim()).map_err(|_| AppError::NotFound)?;
+    let one_sql = format!("SELECT {SQL_SQL_SESSION_COLS} FROM board.sql_session s WHERE s.session_id = $1");
+    let row: Option<SqlSessionRow> = sqlx::query_as(&one_sql).bind(id).fetch_optional(pool).await?;
+    let row = row.ok_or(AppError::NotFound)?;
+    let queries: Vec<(i32, String)> = sqlx::query_as("SELECT seq, query FROM board.sql_query WHERE session_id = $1 ORDER BY seq")
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+    let mut body = sql_session_json(&row);
+    body["queries"] = Value::Array(queries.into_iter().map(|(seq, query)| json!({ "seq": seq, "query": query })).collect());
+    Ok(Json(with_server_time(body)))
+}
+
+async fn sql_sessions_list(State(s): State<BoardState>, headers: HeaderMap, Query(params): Query<SqlSessionsParams>) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    sql_sessions_list_impl(&s, params).await
+}
+
+async fn sql_session_detail(State(s): State<BoardState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    sql_session_detail_impl(&s, &id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2725,5 +3066,209 @@ mod tests {
         assert_eq!(v["days"][0], json!({ "date": "2026-12-08", "label": "mar. 08/12" }));
         assert_eq!(v["days"].as_array().unwrap().len(), 5);
         assert_eq!(v["rows"].as_array().unwrap().len(), 0);
+    }
+
+    // ── requêtes SQL locales (migration 0008) ──
+
+    fn sql_obj(id: &str, started: &str, ended: &str, intent: &str, queries: Value) -> Value {
+        json!({
+            "session_id": id,
+            "started_at": started,
+            "ended_at": ended,
+            "intent": intent,
+            "connection": { "host": "127.0.0.1", "port": 5432, "database": "chef", "user": "sales" },
+            "exit_code": 0,
+            "psql_version": "psql (PostgreSQL) 19.0",
+            "queries": queries,
+        })
+    }
+
+    fn sql_params() -> SqlSessionsParams {
+        SqlSessionsParams {
+            days: None, from: None, to: None, intent: None, host: None, port: None,
+            database: None, user: None, q: None, limit: None, offset: None,
+        }
+    }
+
+    #[test]
+    fn sql_batch_accepte_objet_tableau_et_jsonl() {
+        let a = sql_obj("11111111-1111-4111-8111-111111111111", "2026-12-16T09:00:00Z", "2026-12-16T09:01:00Z", "un", json!(["SELECT 1;"]));
+        let b = sql_obj("22222222-2222-4222-8222-222222222222", "2026-12-16T10:00:00Z", "2026-12-16T10:01:00Z", "deux", json!([]));
+        assert_eq!(parse_sql_batch(a.to_string().as_bytes()).unwrap().len(), 1);
+        assert_eq!(parse_sql_batch(json!([a, b]).to_string().as_bytes()).unwrap().len(), 2);
+        let ndjson = format!("{a}\n\n{b}\n");
+        assert_eq!(parse_sql_batch(ndjson.as_bytes()).unwrap().len(), 2);
+        assert!(parse_sql_batch(b"  \n").is_err());
+        assert!(parse_sql_batch(b"[]").unwrap().is_empty());
+        assert!(parse_sql_batch(b"{\"session_id\":1}").is_err());
+        let mut unknown = a.clone();
+        unknown["connexion"] = json!("libre");
+        assert!(parse_sql_batch(unknown.to_string().as_bytes()).is_err());
+        let bad_line = format!("{a}\n{{pas du json}}\n");
+        assert!(parse_sql_batch(bad_line.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn sql_validation_borne_et_nettoie_les_champs() {
+        let ok = sql_obj("11111111-1111-4111-8111-111111111111", "2026-12-16T09:81:00Z", "2026-12-16T09:01:00Z", "x", json!([]));
+        assert!(parse_sql_batch(ok.to_string().as_bytes()).is_err(), "heure invalide");
+        let raw = parse_sql_batch(sql_obj("11111111-1111-4111-8111-111111111111", "2026-12-16T09:00:00Z", "2026-12-16T09:01:00Z", "  mon intention  ", json!(["SELECT 1;", "   ", "SELECT 2;"]))
+            .to_string().as_bytes()).unwrap().remove(0);
+        let c = validate_sql_session(raw.clone()).unwrap();
+        assert_eq!(c.intent, "mon intention");
+        assert_eq!(c.queries, vec!["SELECT 1;", "SELECT 2;"]);
+        let mut bad = raw.clone(); bad.ended_at = raw.started_at - chrono::Duration::seconds(1);
+        assert!(validate_sql_session(bad).is_err());
+        let mut bad = raw.clone(); bad.intent = "   ".into();
+        assert!(validate_sql_session(bad).is_err());
+        let mut bad = raw.clone(); bad.connection.port = 0;
+        assert!(validate_sql_session(bad).is_err());
+        let mut bad = raw.clone(); bad.connection.port = 70000;
+        assert!(validate_sql_session(bad).is_err());
+        let mut bad = raw.clone(); bad.connection.host = "  ".into();
+        assert!(validate_sql_session(bad).is_err());
+        let mut bad = raw.clone(); bad.queries = vec!["a\0b".into()];
+        assert!(validate_sql_session(bad).is_err());
+        let mut bad = raw.clone(); bad.queries = vec!["x".repeat(MAX_SQL_QUERY_CHARS + 1)];
+        assert!(validate_sql_session(bad).is_err());
+        let mut bad = raw; bad.queries = vec!["SELECT 1;".into(); MAX_SQL_QUERIES + 1];
+        assert!(validate_sql_session(bad).is_err());
+    }
+
+    #[test]
+    fn sql_periode_days_et_bornes_from_to() {
+        let now = at("2026-12-16T12:00:00Z");
+        let (start, end) = sql_period(&sql_params(), now).unwrap();
+        assert_eq!(start, at("2026-11-16T12:00:00Z"));
+        assert_eq!(end, None);
+        let mut p = sql_params(); p.days = Some("7".into());
+        assert_eq!(sql_period(&p, now).unwrap().0, at("2026-12-09T12:00:00Z"));
+        p.days = Some("0".into());
+        assert_eq!(sql_period(&p, now).unwrap().0, at("2026-12-15T12:00:00Z"));
+        p.days = Some("9999".into());
+        assert_eq!(sql_period(&p, now).unwrap().0, now - chrono::Duration::days(365));
+        p.days = Some("abc".into());
+        assert_eq!(sql_period(&p, now).unwrap().0, at("2026-11-16T12:00:00Z"));
+        let mut p = sql_params(); p.from = Some("2026-12-01".into()); p.to = Some("2026-12-15".into());
+        let (start, end) = sql_period(&p, now).unwrap();
+        assert_eq!(start, at("2026-12-01T00:00:00Z"));
+        assert_eq!(end, Some(at("2026-12-15T23:59:59.999999Z")));
+        let mut p = sql_params(); p.from = Some("2026-12-16T08:00:00+01:00".into()); p.to = Some("2026-12-16T09:00:00Z".into());
+        let (start, end) = sql_period(&p, now).unwrap();
+        assert_eq!(start, at("2026-12-16T07:00:00Z"));
+        assert_eq!(end, Some(at("2026-12-16T09:00:00Z")));
+        let mut p = sql_params(); p.from = Some("2026-12-16".into()); p.to = Some("2026-12-15".into());
+        assert!(sql_period(&p, now).is_err());
+        let mut p = sql_params(); p.from = Some("demain".into());
+        assert!(sql_period(&p, now).is_err());
+    }
+
+    #[tokio::test]
+    async fn sql_auth_refusee_sans_jeton_ni_jwt() {
+        let state = BoardState { pool: None, ingest_token: Some("0123456789abcdef0123".into()) };
+        let body = axum::body::Bytes::from_static(b"{}");
+        assert!(matches!(ingest_sql_sessions(State(state.clone()), HeaderMap::new(), body.clone()).await, Err(AppError::NotFound)));
+        let mut h = HeaderMap::new();
+        h.insert("x-board-token", HeaderValue::from_static("mauvais-jeton-0123456789"));
+        assert!(matches!(ingest_sql_sessions(State(state.clone()), h, body).await, Err(AppError::NotFound)));
+        assert!(matches!(sql_sessions_list(State(state.clone()), HeaderMap::new(), Query(sql_params())).await, Err(AppError::NotFound)));
+        assert!(matches!(sql_session_detail(State(state.clone()), HeaderMap::new(), Path("11111111-1111-4111-8111-111111111111".into())).await, Err(AppError::NotFound)));
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer pas-un-jwt"));
+        assert!(sql_session_detail(State(state), h, Path("11111111-1111-4111-8111-111111111111".into())).await.is_err());
+    }
+
+    async fn sql_test_pool() -> Option<PgPool> {
+        let Ok(url) = std::env::var("BOARD_SQL_TEST_DATABASE_URL") else {
+            eprintln!("IGNORÉ: BOARD_SQL_TEST_DATABASE_URL absent");
+            return None;
+        };
+        if !(url.contains("@127.0.0.1") || url.contains("@localhost")) {
+            eprintln!("IGNORÉ: base de test non locale");
+            return None;
+        }
+        Some(PgPoolOptions::new().max_connections(2).connect(&url).await.expect("connexion PG jetable"))
+    }
+
+    fn sql_auth_headers(token: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("x-board-token", HeaderValue::from_str(token).unwrap());
+        h
+    }
+
+    #[tokio::test]
+    async fn sql_ingest_idempotence_filtres_et_detail_sur_pg_jetable() {
+        let Some(pool) = sql_test_pool().await else { return; };
+        let token = "0123456789abcdef0123";
+        let state = BoardState { pool: Some(pool.clone()), ingest_token: Some(token.into()) };
+        let marker = format!("test-{}", Uuid::new_v4());
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let now = Utc::now();
+        let s1 = json!({
+            "session_id": id1, "started_at": now - chrono::Duration::hours(2), "ended_at": now - chrono::Duration::hours(1),
+            "intent": "test DAI-9998 trial_alert", "connection": { "host": marker, "port": 5432, "database": "devdb", "user": "sales" },
+            "exit_code": 0, "psql_version": "psql (PostgreSQL) 19.0", "queries": ["SELECT 1;", "SELECT 2;"],
+        });
+        let s2 = json!({
+            "session_id": id2, "started_at": now - chrono::Duration::days(40), "ended_at": now - chrono::Duration::days(39),
+            "intent": "autre intention", "connection": { "host": marker, "port": 5433, "database": "otherdb", "user": "other" },
+            "exit_code": 1, "queries": ["DELETE FROM secret_thing;"],
+        });
+        let body = axum::body::Bytes::from(format!("{s1}\n{s2}\n"));
+        // Jeton absent ou faux avec une vraie base : refus avant toute écriture.
+        assert!(matches!(ingest_sql_sessions(State(state.clone()), HeaderMap::new(), body.clone()).await, Err(AppError::NotFound)));
+        assert!(matches!(ingest_sql_sessions(State(state.clone()), sql_auth_headers("faux-jeton-0123456789"), body.clone()).await, Err(AppError::NotFound)));
+        let first = ingest_sql_sessions(State(state.clone()), sql_auth_headers(token), body).await.unwrap().0;
+        assert_eq!((first["received"].as_u64(), first["inserted"].as_u64(), first["duplicates"].as_u64()), (Some(2), Some(2), Some(0)));
+        // Rejeu du même lot (mêmes UUID) : aucune duplication ni écrasement.
+        let mut s1_modified = s1.clone();
+        s1_modified["intent"] = json!("INTENTION ECRASEE");
+        let replay = axum::body::Bytes::from(json!([s1_modified, s2]).to_string());
+        let second = ingest_sql_sessions(State(state.clone()), sql_auth_headers(token), replay).await.unwrap().0;
+        assert_eq!((second["inserted"].as_u64(), second["duplicates"].as_u64()), (Some(0), Some(2)));
+
+        let list = |mut p: SqlSessionsParams| { p.host = Some(marker.clone()); async { sql_sessions_list_impl(&state, p).await.unwrap().0 } };
+        let default = list(sql_params()).await;
+        assert_eq!(default["total"], 1, "40 jours hors fenêtre par défaut 30 j");
+        assert_eq!(default["sessions"][0]["session_id"], json!(id1.to_string()));
+        let mut p = sql_params(); p.days = Some("60".into());
+        let two = list(p).await;
+        assert_eq!(two["total"], 2);
+        assert_eq!(two["sessions"][0]["session_id"], json!(id1.to_string()));
+        assert_eq!(two["sessions"][0]["query_count"], 2);
+        assert_eq!(two["sessions"][0]["user"], "sales");
+        assert_eq!(two["sessions"][0]["intent"], "test DAI-9998 trial_alert");
+        assert_eq!(two["sessions"][1]["session_id"], json!(id2.to_string()));
+        let mut p = sql_params(); p.days = Some("60".into()); p.limit = Some("1".into()); p.offset = Some("1".into());
+        let page = list(p).await;
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(page["sessions"][0]["session_id"], json!(id2.to_string()));
+        let mut p = sql_params(); p.days = Some("60".into()); p.intent = Some("TRIAL_ALERT".into());
+        assert_eq!(list(p).await["total"], 1);
+        let mut p = sql_params(); p.days = Some("60".into()); p.port = Some("5433".into());
+        assert_eq!(list(p).await["sessions"][0]["session_id"], json!(id2.to_string()));
+        let mut p = sql_params(); p.days = Some("60".into()); p.database = Some("devdb".into());
+        assert_eq!(list(p).await["sessions"][0]["session_id"], json!(id1.to_string()));
+        let mut p = sql_params(); p.days = Some("60".into()); p.user = Some("other".into());
+        assert_eq!(list(p).await["sessions"][0]["session_id"], json!(id2.to_string()));
+        let mut p = sql_params(); p.days = Some("60".into()); p.q = Some("select 2".into());
+        assert_eq!(list(p).await["total"], 1);
+        let mut p = sql_params(); p.days = Some("60".into()); p.q = Some("SECRET_THING".into());
+        assert_eq!(list(p).await["sessions"][0]["session_id"], json!(id2.to_string()));
+        let mut p = sql_params(); p.days = Some("60".into()); p.q = Some("introuvable-xyz".into());
+        assert_eq!(list(p).await["total"], 0);
+        let mut p = sql_params(); p.from = Some((now - chrono::Duration::minutes(150)).to_rfc3339()); p.to = Some((now - chrono::Duration::minutes(30)).to_rfc3339());
+        assert_eq!(list(p).await["sessions"][0]["session_id"], json!(id1.to_string()));
+        let mut p = sql_params(); p.port = Some("abc".into());
+        assert!(sql_sessions_list_impl(&state, p).await.is_err());
+
+        let detail = sql_session_detail_impl(&state, &id1.to_string()).await.unwrap().0;
+        assert_eq!(detail["intent"], "test DAI-9998 trial_alert");
+        assert_eq!(detail["queries"], json!([{"seq": 0, "query": "SELECT 1;"}, {"seq": 1, "query": "SELECT 2;"}]));
+        assert!(matches!(sql_session_detail_impl(&state, &Uuid::new_v4().to_string()).await, Err(AppError::NotFound)));
+        assert!(matches!(sql_session_detail_impl(&state, "pas-un-uuid").await, Err(AppError::NotFound)));
+        sqlx::query("DELETE FROM board.sql_session WHERE host = $1").bind(&marker).execute(&pool).await.ok();
     }
 }
