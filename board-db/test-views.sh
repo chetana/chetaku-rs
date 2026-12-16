@@ -77,6 +77,21 @@ psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0005_qualite.down.sql" >
 ok "0005 down : colonne retirée, événements conservés" "$(psql -d board_down_test -tAc "select (select count(*) from information_schema.columns where table_schema='board' and table_name='ticket_status_event' and column_name='author_account_id')||':'||count(*) from board.ticket_status_event")" "0:2"
 psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0005_qualite.down.sql" >/dev/null 2>&1
 ok "0005 down rejeu : sans effet" "$(psql -d board_down_test -tAc "select (select count(*) from information_schema.columns where table_schema='board' and table_name='ticket_status_event' and column_name='author_account_id')||':'||count(*) from board.ticket_status_event")" "0:2"
+# 0006 corrections IA : table (jour, feature, metric), upsert par valeur absolue, rejeu idempotent, CHECK fermés, down propre.
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0006_corrections_ia.sql" >/dev/null 2>&1
+ok "0006 up : correction_day présent" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='correction_day'")" "1"
+psql -d board_down_test -q -c "insert into board.correction_day(day,feature,metric,value) values ('2026-12-15','product_matching','ai_validated',40),('2026-12-15','product_matching','corrected_any',3),('2026-12-15','ai_event','pipeline_run_success',9) on conflict (day,feature,metric) do update set value=excluded.value" -c "insert into board.correction_day(day,feature,metric,value) values ('2026-12-15','product_matching','ai_validated',41) on conflict (day,feature,metric) do update set value=excluded.value" >/dev/null
+ok "0006 upsert écrase la valeur (jamais additionne)" "$(psql -d board_down_test -tAc "select value from board.correction_day where day='2026-12-15' and feature='product_matching' and metric='ai_validated'")" "41"
+ok "0006 ventilation : les trois lignes coexistent" "$(psql -d board_down_test -tAc "select count(*)||':'||sum(value) from board.correction_day where day='2026-12-15'")" "3:53"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0006_corrections_ia.sql" >/dev/null 2>&1
+ok "0006 rejeu : idempotent, lignes intactes" "$(psql -d board_down_test -tAc "select count(*)||':'||sum(value) from board.correction_day where day='2026-12-15'")" "3:53"
+ok "0006 CHECK metric fermé" "$(psql -d board_down_test -tAc "insert into board.correction_day(day,feature,metric,value) values ('2026-12-15','ai_event','texte_libre',1)" 2>&1 | head -1 | grep -qi check && echo rejete || echo accepte)" "rejete"
+ok "0006 CHECK feature fermé" "$(psql -d board_down_test -tAc "insert into board.correction_day(day,feature,metric,value) values ('2026-12-15','metier','ai_validated',1)" 2>&1 | head -1 | grep -qi check && echo rejete || echo accepte)" "rejete"
+ok "0006 CHECK value négative" "$(psql -d board_down_test -tAc "insert into board.correction_day(day,feature,metric,value) values ('2026-12-15','ai_event','pipeline_run_success',-1)" 2>&1 | head -1 | grep -qi check && echo rejete || echo accepte)" "rejete"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0006_corrections_ia.down.sql" >/dev/null 2>&1
+ok "0006 down : table retirée" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='correction_day'")" "0"
+psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0006_corrections_ia.down.sql" >/dev/null 2>&1
+ok "0006 down rejeu : sans effet" "$(psql -d board_down_test -tAc "select count(*) from information_schema.tables where table_schema='board' and table_name='correction_day'")" "0"
 psql -d board_down_test -q -v ON_ERROR_STOP=1 -f "$HERE/0001_board.down.sql" >/dev/null 2>&1
 ok "down retire board" "$(psql -d board_down_test -tAc "select count(*) from pg_namespace where nspname='board'")" "0"
 ok "down laisse public intact" "$(psql -d board_down_test -tAc "select count(*) from public.sentinelle")" "0"

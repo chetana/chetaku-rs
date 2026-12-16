@@ -1,7 +1,7 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
 //! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures`, `GET /board/week-metrics`,
-//! `GET /board/conso` et `GET /board/quality`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! `GET /board/conso`, `GET /board/quality` et `GET /board/corrections-ia`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 //! Les deux compteurs acceptent `?scope=me|team` (défaut `me`, voir `Scope`) et renvoient le scope servi.
 //! Conso : agrégats quotidiens par famille (migration 0004), écrit = entrée hors cache_read + sortie.
 
@@ -36,6 +36,23 @@ const MAX_CONSO_SESSIONS: i64 = 1_000_000;
 /// Familles admises dans `conso_days` : répartition par modèle, `total` (ligne de totaux du collecteur, sessions
 /// distinctes tous modèles) et `opencode` (réservé : sessions workers OpenCode si mesurées un jour proprement).
 const CONSO_FAMILIES: [&str; 5] = ["sonnet", "haiku", "autre", "opencode", "total"];
+/// Corrections IA (migration 0006) : fonctionnalités admises dans `correction_days` — les quatre
+/// `feature` de `correction_event` (djust-sales), plus le volume `ai_event` et la couverture du lien
+/// `extraction_id` (`correction_event`). Et métriques fermées, même liste que le CHECK de 0006.
+const CORRECTION_FEATURES: [&str; 6] = ["ai_event", "correction_event", "product_matching", "line_extraction", "request_extraction", "unit_recognition"];
+const CORRECTION_METRICS: [&str; 21] = [
+    "pipeline_run_success", "pipeline_run_failure",
+    "llm_call_success", "llm_call_failure", "llm_call_cancelled",
+    "ocr_call_success", "ocr_call_failure", "ocr_call_cancelled",
+    "matching_matched_n", "matching_needs_review_n", "matching_not_found_n", "matching_needs_deep_n",
+    "corrections_linked", "corrections_unlinked",
+    "ai_validated", "corrected_any", "corrected_variant", "corrected_qty",
+    "confirm_ai", "corrected_account",
+    "gestures_learning",
+];
+/// Borne d'une valeur d'agrégat corrections IA : très large devant les volumes quotidiens attendus
+/// (lignes/appels par jour), elle refuse les valeurs absurdes sans gêner une mesure réelle.
+const MAX_CORRECTION_VALUE: i64 = 100_000_000;
 const CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Scope personnel (migration 0003) : les compteurs « me » ne comptent que ses MR et ses tickets.
@@ -98,6 +115,7 @@ fn router_with(state: BoardState) -> Router<PgPool> {
         .route("/board/week-metrics", get(week_metrics))
         .route("/board/conso", get(conso))
         .route("/board/quality", get(quality))
+        .route("/board/corrections-ia", get(corrections_ia))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -165,6 +183,8 @@ pub struct Payload {
     thread_opens: Vec<RawThreadOpen>,
     #[serde(default)]
     conso_days: Vec<RawConsoDay>,
+    #[serde(default)]
+    correction_days: Vec<RawCorrectionDay>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -306,6 +326,18 @@ struct RawConsoDay {
     sessions: i32,
 }
 
+/// Agrégat quotidien de corrections IA (migration 0006) : une ligne (jour, feature, metric) = valeur
+/// absolue du jour, produite par le collecteur depuis des agrégats SQL de la base djust-sales (aucun
+/// contenu, aucun identifiant métier ne transite). L'ingest écrase, il n'additionne jamais.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawCorrectionDay {
+    day: NaiveDate,
+    feature: String,
+    metric: String,
+    value: i64,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawDecision {
@@ -356,8 +388,8 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             return err("error_class invalide (a-z _, ≤ 24)");
         }
     }
-    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len() + p.conso_days.len();
-    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len(), p.conso_days.len()].iter().any(|n| *n > MAX_ROWS) {
+    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len() + p.conso_days.len() + p.correction_days.len();
+    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len(), p.conso_days.len(), p.correction_days.len()].iter().any(|n| *n > MAX_ROWS) {
         return Err(format!("trop de lignes (≤ {MAX_ROWS} par liste)"));
     }
     for e in &mut p.epics {
@@ -481,10 +513,28 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             }
         }
     }
+    {
+        // Corrections IA : feature et metric fermées, valeur bornée, doublon (jour, feature, metric) refusé.
+        let mut seen = std::collections::HashSet::new();
+        for c in &p.correction_days {
+            if !CORRECTION_FEATURES.contains(&c.feature.as_str()) {
+                return err("correction invalide (feature inconnue)");
+            }
+            if !CORRECTION_METRICS.contains(&c.metric.as_str()) {
+                return err("correction invalide (metric inconnue)");
+            }
+            if !(0..=MAX_CORRECTION_VALUE).contains(&c.value) {
+                return err("correction invalide (value hors bornes)");
+            }
+            if !seen.insert((c.day, c.feature.clone(), c.metric.clone())) {
+                return err("correction invalide (jour, feature et metric en double)");
+            }
+        }
+    }
     let rows = json!({
         "epics": p.epics, "tickets": p.tickets, "events": p.ticket_events, "days": p.epic_days,
         "mrs": p.mrs, "items": p.items, "decisions": p.decisions, "thread_closures": p.thread_closures,
-        "thread_opens": p.thread_opens, "conso_days": p.conso_days,
+        "thread_opens": p.thread_opens, "conso_days": p.conso_days, "correction_days": p.correction_days,
     });
     Ok(Clean { payload: p, rows, total })
 }
@@ -577,6 +627,13 @@ const SQL_CONSO: &str = "INSERT INTO board.conso_day (day, family, written_token
     ON CONFLICT (day, family) DO UPDATE SET written_tokens = EXCLUDED.written_tokens, output_tokens = EXCLUDED.output_tokens,
         calls = EXCLUDED.calls, sessions = EXCLUDED.sessions, updated_at = now()";
 
+// Agrégat corrections IA par (jour, feature, metric), valeur absolue de la fenêtre envoyée par le collecteur :
+// écrase, n'additionne jamais.
+const SQL_CORRECTIONS: &str = "INSERT INTO board.correction_day (day, feature, metric, value, updated_at)
+    SELECT day, feature, metric, value, now()
+    FROM jsonb_to_recordset($1::jsonb) AS x(day date, feature text, metric text, value bigint)
+    ON CONFLICT (day, feature, metric) DO UPDATE SET value = EXCLUDED.value, updated_at = now()";
+
 // last_ok_at suit l'horloge du serveur ; un passage en erreur ou « non synchronisé » ne l'efface jamais.
 const SQL_SOURCE: &str = "INSERT INTO board.source_state (source, status, last_ok_at, last_attempt_at, data_as_of, error_class, every_seconds, rows_written)
     VALUES ($1, $2, CASE WHEN $2 = 'ok' THEN now() END, now(), $3, $4, $5, $6)
@@ -610,6 +667,7 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
     sqlx::query(SQL_THREAD_CLOSURES).bind(&c.rows["thread_closures"]).execute(&mut *tx).await?;
     sqlx::query(SQL_THREAD_OPENS).bind(&c.rows["thread_opens"]).execute(&mut *tx).await?;
     sqlx::query(SQL_CONSO).bind(&c.rows["conso_days"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_CORRECTIONS).bind(&c.rows["correction_days"]).execute(&mut *tx).await?;
     sqlx::query(SQL_SOURCE)
         .bind(&p.source).bind(&p.status).bind(p.data_as_of).bind(&p.error_class).bind(p.every_seconds).bind(c.total as i32)
         .execute(&mut *tx).await?;
@@ -1346,6 +1404,172 @@ async fn quality(State(s): State<BoardState>, headers: HeaderMap, Query(params):
     Ok(Json(with_server_time(assemble_quality(today, start, &rows, measured_from))))
 }
 
+// ── corrections IA quotidiennes (section Corrections IA de la page Semaine) ─────
+// Endpoint séparé de /board/week (même garde JWT) : tant que la migration 0006 n'est pas jouée,
+// la section s'affiche en « pas encore disponible » sans casser la page — comme Conso/Qualité.
+// Définitions (collecteur, migration 0006 ; agrégats SQL sur la base djust-sales, par jour de Paris) :
+//   ai_validated      lignes IA validées par un humain : confirm product_matching avec proposition
+//                     figée non vide (dénominateur canonique du guide de justesse djust-sales §2) ;
+//   corrected_any     parmi elles, celles dont le produit OU la quantité retenus diffèrent de la
+//                     proposition (corrected_variant / corrected_qty en donnent le détail) ;
+//   correction_rate_pct = corrected_any / ai_validated × 100 (null si ai_validated = 0).
+// Le taux ne rapporte donc PAS les corrections à ai_event : un run n'est pas une ligne, l'événement
+// de correction est daté du jour de validation (pas du run) et extraction_id n'est rempli que depuis
+// l'enrichissement du 14/12/2026 — les compteurs corrections_linked/unlinked exposent cette couverture
+// à titre de diagnostic, jamais comme dénominateur. ai_event reste le volume (runs, appels, entonnoir).
+// Un jour est *mesuré* si le collecteur a émis ses lignes pour ce jour (ai_validated présent, zéros
+// inclus) : avant le premier passage, measured=false — jamais un 0 inventé. Les totaux ne somment que
+// les jours mesurés. Fenêtre glissante `?days=N` bornée 1..60, défaut 14 (clamp_days, jamais de 400).
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct CorrectionRow {
+    pub day: NaiveDate,
+    pub feature: String,
+    pub metric: String,
+    pub value: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CorrectionsParams {
+    #[serde(default)]
+    days: Option<String>,
+}
+
+/// Part des corrections rattachées à une extraction (extraction_id non NULL) : diagnostic de
+/// couverture du lien correction↔run, jamais un taux de justesse. Null si aucun événement.
+fn linked_share(linked: i64, unlinked: i64) -> Option<f64> {
+    if linked + unlinked > 0 {
+        Some(linked as f64 / (linked + unlinked) as f64)
+    } else {
+        None
+    }
+}
+
+pub fn assemble_corrections(today: NaiveDate, start: NaiveDate, rows: &[CorrectionRow], measured_from: Option<NaiveDate>) -> Value {
+    use std::collections::BTreeMap;
+    let start = if start > today { today } else { start };
+    let by: BTreeMap<(NaiveDate, String, String), i64> = rows
+        .iter()
+        .map(|r| ((r.day, r.feature.clone(), r.metric.clone()), r.value))
+        .collect();
+    let get = |d: NaiveDate, f: &str, m: &str| by.get(&(d, f.to_string(), m.to_string())).copied().unwrap_or(0);
+    let has = |d: NaiveDate, f: &str, m: &str| by.contains_key(&(d, f.to_string(), m.to_string()));
+    // Totaux fenêtre (jours mesurés seuls) : validated, corrected_any, corrected_variant, corrected_qty,
+    // runs ok, runs échec, appels LLM (sommes des trois issues), appels OCR, matching Σn (4 issues),
+    // gestes product_matching, line_extraction, request_extraction, unit_recognition, confirm_ai,
+    // corrected_account, linked, unlinked.
+    let mut tot = [0i64; 20];
+    let mut measured_days = 0i64;
+    let mut days: Vec<Value> = Vec::new();
+    let mut d = start;
+    while d <= today {
+        let measured = has(d, "product_matching", "ai_validated");
+        let validated = get(d, "product_matching", "ai_validated");
+        let corrected_any = get(d, "product_matching", "corrected_any");
+        let corrected_variant = get(d, "product_matching", "corrected_variant");
+        let corrected_qty = get(d, "product_matching", "corrected_qty");
+        let runs_ok = get(d, "ai_event", "pipeline_run_success");
+        let runs_fail = get(d, "ai_event", "pipeline_run_failure");
+        let llm_ok = get(d, "ai_event", "llm_call_success");
+        let llm_fail = get(d, "ai_event", "llm_call_failure");
+        let llm_cancelled = get(d, "ai_event", "llm_call_cancelled");
+        let ocr_ok = get(d, "ai_event", "ocr_call_success");
+        let ocr_fail = get(d, "ai_event", "ocr_call_failure");
+        let ocr_cancelled = get(d, "ai_event", "ocr_call_cancelled");
+        let m_matched = get(d, "ai_event", "matching_matched_n");
+        let m_review = get(d, "ai_event", "matching_needs_review_n");
+        let m_notfound = get(d, "ai_event", "matching_not_found_n");
+        let m_deep = get(d, "ai_event", "matching_needs_deep_n");
+        let g_pm = get(d, "product_matching", "gestures_learning");
+        let g_le = get(d, "line_extraction", "gestures_learning");
+        let g_re = get(d, "request_extraction", "gestures_learning");
+        let g_ur = get(d, "unit_recognition", "gestures_learning");
+        let confirm_ai = get(d, "request_extraction", "confirm_ai");
+        let corrected_account = get(d, "request_extraction", "corrected_account");
+        let linked = get(d, "correction_event", "corrections_linked");
+        let unlinked = get(d, "correction_event", "corrections_unlinked");
+        if measured {
+            measured_days += 1;
+            for (i, v) in [validated, corrected_any, corrected_variant, corrected_qty, runs_ok, runs_fail, llm_ok + llm_fail + llm_cancelled, ocr_ok + ocr_fail + ocr_cancelled, m_matched, m_review, m_notfound, m_deep, g_pm, g_le, g_re, g_ur, confirm_ai, corrected_account, linked, unlinked].iter().enumerate() {
+                tot[i] += *v;
+            }
+        }
+        days.push(json!({
+            "day": d.to_string(),
+            "date": d.to_string(),
+            "label": format!("{} {:02}/{:02}", JOURS[d.weekday().num_days_from_monday() as usize], d.day(), d.month()),
+            "measured": measured,
+            "ai_validated": validated,
+            "corrected_any": corrected_any,
+            "corrected_variant": corrected_variant,
+            "corrected_qty": corrected_qty,
+            "correction_rate_pct": if measured { ratio_pct(corrected_any, validated) } else { None },
+            "pipeline_run_success": runs_ok,
+            "pipeline_run_failure": runs_fail,
+            "llm_calls": llm_ok + llm_fail + llm_cancelled,
+            "ocr_calls": ocr_ok + ocr_fail + ocr_cancelled,
+            "matching_matched_n": m_matched,
+            "matching_needs_review_n": m_review,
+            "matching_not_found_n": m_notfound,
+            "matching_needs_deep_n": m_deep,
+            "gestures_learning": {
+                "product_matching": g_pm, "line_extraction": g_le,
+                "request_extraction": g_re, "unit_recognition": g_ur,
+            },
+            "confirm_ai": confirm_ai,
+            "corrected_account": corrected_account,
+            "corrections_linked": linked,
+            "corrections_unlinked": unlinked,
+            "linked_share": if measured { linked_share(linked, unlinked) } else { None },
+        }));
+        d = d.succ_opt().unwrap_or(d);
+        if d == start {
+            break; // succ_opt a échoué (date extrême) : pas de boucle infinie
+        }
+    }
+    let (t_confirm_ai, t_corrected_account, t_linked, t_unlinked) = (tot[16], tot[17], tot[18], tot[19]);
+    json!({
+        "schema_version": 1,
+        "start": start.to_string(),
+        "end": today.to_string(),
+        "window_days": days.len(),
+        "measured_from": measured_from.map(|x| x.to_string()),
+        "days": days,
+        "totals": {
+            "ai_validated": tot[0], "corrected_any": tot[1],
+            "corrected_variant": tot[2], "corrected_qty": tot[3],
+            "correction_rate_pct": ratio_pct(tot[1], tot[0]),
+            "pipeline_run_success": tot[4], "pipeline_run_failure": tot[5],
+            "llm_calls": tot[6], "ocr_calls": tot[7],
+            "matching_matched_n": tot[8], "matching_needs_review_n": tot[9],
+            "matching_not_found_n": tot[10], "matching_needs_deep_n": tot[11],
+            "gestures_learning": {
+                "product_matching": tot[12], "line_extraction": tot[13],
+                "request_extraction": tot[14], "unit_recognition": tot[15],
+            },
+            "confirm_ai": t_confirm_ai, "corrected_account": t_corrected_account,
+            "corrections_linked": t_linked, "corrections_unlinked": t_unlinked,
+            "linked_share": linked_share(t_linked, t_unlinked),
+            "measured_days": measured_days,
+        },
+    })
+}
+
+const SQL_CORRECTION_DAY: &str = "SELECT day, feature, metric, value FROM board.correction_day
+    WHERE day >= $1 AND day <= $2 ORDER BY day, feature, metric";
+const SQL_CORRECTION_MIN_DAY: &str = "SELECT min(day) FROM board.correction_day WHERE day <= $1";
+
+async fn corrections_ia(State(s): State<BoardState>, headers: HeaderMap, Query(params): Query<CorrectionsParams>) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    let today = Utc::now().with_timezone(&Paris).date_naive();
+    let days = clamp_days(params.days.as_deref());
+    let start = today - chrono::Duration::days(days - 1);
+    let (measured_from,): (Option<NaiveDate>,) = sqlx::query_as(SQL_CORRECTION_MIN_DAY).bind(today).fetch_one(pool).await?;
+    let rows: Vec<CorrectionRow> = sqlx::query_as(SQL_CORRECTION_DAY).bind(start).bind(today).fetch_all(pool).await?;
+    Ok(Json(with_server_time(assemble_corrections(today, start, &rows, measured_from))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1827,6 +2051,109 @@ mod tests {
         assert_eq!(v["totals"]["ratio_pct"], Value::Null);
         assert_eq!(ratio_pct(1, 3), Some(33.3));
         assert_eq!(ratio_pct(0, 5), Some(0.0));
+    }
+
+    // ── corrections IA quotidiennes (migration 0006) ──
+
+    fn crow2(day: &str, feature: &str, metric: &str, value: i64) -> CorrectionRow {
+        CorrectionRow { day: d(day), feature: feature.into(), metric: metric.into(), value }
+    }
+
+    #[test]
+    fn corrections_accepte_absent_ou_present_et_refuse_inconnu_negatif_doublon() {
+        // Rétrocompatibilité : payload sans correction_days accepté tel quel (autres collecteurs).
+        assert_eq!(validate(&base(json!({}))).unwrap().total, 0);
+        let c = validate(&base(json!({
+            "correction_days": [
+                { "day": "2026-12-15", "feature": "product_matching", "metric": "ai_validated", "value": 42 },
+                { "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_success", "value": 7 },
+            ],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 2);
+        let one = |v: Value| validate(&base(json!({ "correction_days": [v] }))).is_err();
+        assert!(one(json!({ "day": "2026-12-15", "feature": "inconnu", "metric": "ai_validated", "value": 1 })));
+        assert!(one(json!({ "day": "2026-12-15", "feature": "ai_event", "metric": "texte_libre", "value": 1 })));
+        assert!(one(json!({ "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_success", "value": -1 })));
+        assert!(one(json!({ "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_success", "value": 100_000_001 })));
+        assert!(one(json!({ "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_success", "value": 1, "tenant": "secret" })));
+        assert!(validate(&base(json!({
+            "correction_days": [
+                { "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_success", "value": 1 },
+                { "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_success", "value": 2 },
+            ],
+        })))
+        .is_err());
+        // Même jour, metric différente : accepté.
+        assert!(validate(&base(json!({
+            "correction_days": [
+                { "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_success", "value": 1 },
+                { "day": "2026-12-15", "feature": "ai_event", "metric": "pipeline_run_failure", "value": 0 },
+            ],
+        })))
+        .is_ok());
+        assert!(SQL_CORRECTIONS.contains("ON CONFLICT (day, feature, metric)"));
+    }
+
+    #[test]
+    fn corrections_assemble_jours_mesures_totaux_et_taux() {
+        // 14/12 mesuré explicitement (ai_validated présent, corrigés 3/40 dont variante 2 + quantité 1) ;
+        // 15/12 sans aucune ligne : non mesuré, compteurs bruts à zéro mais JAMAIS présentés comme mesurés,
+        // taux null et hors totaux (ses 0 ne diluent pas la fenêtre mesurée).
+        let rows = vec![
+            crow2("2026-12-14", "product_matching", "ai_validated", 40),
+            crow2("2026-12-14", "product_matching", "corrected_any", 3),
+            crow2("2026-12-14", "product_matching", "corrected_variant", 2),
+            crow2("2026-12-14", "product_matching", "corrected_qty", 1),
+            crow2("2026-12-14", "ai_event", "pipeline_run_success", 9),
+            crow2("2026-12-14", "ai_event", "pipeline_run_failure", 1),
+            crow2("2026-12-14", "ai_event", "llm_call_success", 100),
+            crow2("2026-12-14", "ai_event", "llm_call_cancelled", 5),
+            crow2("2026-12-14", "ai_event", "matching_needs_review_n", 12),
+            crow2("2026-12-14", "line_extraction", "gestures_learning", 4),
+            crow2("2026-12-14", "correction_event", "corrections_linked", 30),
+            crow2("2026-12-14", "correction_event", "corrections_unlinked", 10),
+        ];
+        let v = assemble_corrections(d("2026-12-15"), d("2026-12-14"), &rows, Some(d("2026-12-14")));
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0]["measured"], true);
+        assert_eq!(days[0]["ai_validated"], 40);
+        assert_eq!(days[0]["correction_rate_pct"], 7.5); // 3 corrigées / 40 validées IA
+        assert_eq!(days[0]["llm_calls"], 105); // succès + annulés (échecs absents = 0)
+        assert_eq!(days[0]["gestures_learning"]["line_extraction"], 4);
+        assert_eq!(days[0]["linked_share"], 0.75); // diagnostic de couverture, pas un taux de justesse
+        assert_eq!(days[1]["measured"], false);
+        assert_eq!(days[1]["correction_rate_pct"], Value::Null);
+        assert_eq!(days[1]["linked_share"], Value::Null);
+        assert_eq!(v["totals"]["ai_validated"], 40);
+        assert_eq!(v["totals"]["corrected_any"], 3);
+        assert_eq!(v["totals"]["correction_rate_pct"], 7.5);
+        assert_eq!(v["totals"]["llm_calls"], 105);
+        assert_eq!(v["totals"]["measured_days"], 1);
+        assert_eq!(v["totals"]["linked_share"], 0.75);
+        assert_eq!(v["measured_from"], "2026-12-14");
+    }
+
+    #[test]
+    fn corrections_sans_mesure_ou_sans_validee_taux_null_jamais_invente() {
+        // Aucun passage collecteur : measured_from null, tous non mesurés, aucun taux.
+        let v = assemble_corrections(d("2026-12-15"), d("2026-12-14"), &[], None);
+        assert_eq!(v["measured_from"], Value::Null);
+        assert_eq!(v["totals"]["measured_days"], 0);
+        assert_eq!(v["totals"]["correction_rate_pct"], Value::Null);
+        assert_eq!(v["totals"]["linked_share"], Value::Null);
+        // Jour mesuré (collecteur passé, grille à zéro) sans ligne validée : taux null, pas 0 %.
+        let rows = vec![crow2("2026-12-15", "product_matching", "ai_validated", 0)];
+        let v = assemble_corrections(d("2026-12-15"), d("2026-12-15"), &rows, Some(d("2026-12-15")));
+        let day = &v["days"][0];
+        assert_eq!(day["measured"], true);
+        assert_eq!(day["correction_rate_pct"], Value::Null);
+        assert_eq!(linked_share(0, 0), None);
+        assert_eq!(linked_share(1, 3), Some(0.25));
+        // Fenêtre qualité réutilisée : défaut 14, borné 1..60.
+        assert_eq!(clamp_days(None), 14);
+        assert!(SQL_CORRECTION_DAY.contains("board.correction_day"));
     }
 
     // ── page Semaine ──
