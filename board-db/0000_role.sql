@@ -13,7 +13,7 @@ DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO board_app', current_
 GRANT USAGE ON SCHEMA board TO board_app;
 GRANT SELECT ON ALL TABLES IN SCHEMA board TO board_app;
 -- ticket_status_event en UPDATE : remplissage de author_account_id au backfill (migration 0005), l'API ne pousse jamais NULL par-dessus un auteur connu.
-GRANT INSERT, UPDATE ON board.source_state, board.epic, board.ticket, board.epic_day, board.item, board.thread_closure_day, board.conso_day, board.correction_day, board.ticket_status_event TO board_app;
+GRANT INSERT, UPDATE ON board.source_state, board.epic, board.ticket, board.epic_day, board.item, board.thread_closure_day, board.conso_day, board.correction_day, board.conso_opencode_day, board.ticket_status_event TO board_app;
 GRANT INSERT ON board.collector_run, board.mr_state, board.decision, board.holiday TO board_app;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA board TO board_app;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA board TO board_app;

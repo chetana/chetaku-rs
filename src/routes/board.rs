@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower_http::cors::{AllowHeaders, CorsLayer};
 use std::{
+    collections::BTreeMap,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -36,6 +37,8 @@ const MAX_CONSO_SESSIONS: i64 = 1_000_000;
 /// Familles admises dans `conso_days` : répartition par modèle, `total` (ligne de totaux du collecteur, sessions
 /// distinctes tous modèles) et `opencode` (réservé : sessions workers OpenCode si mesurées un jour proprement).
 const CONSO_FAMILIES: [&str; 5] = ["sonnet", "haiku", "autre", "opencode", "total"];
+/// Projets OpenCode (migration 0007) : fermés — chef (djust), moogle (perso), autre. Jamais devinés ni mélangés.
+const OPENCODE_PROJECTS: [&str; 3] = ["chef", "moogle", "autre"];
 /// Corrections IA (migration 0006) : fonctionnalités admises dans `correction_days` — les quatre
 /// `feature` de `correction_event` (djust-sales), plus le volume `ai_event` et la couverture du lien
 /// `extraction_id` (`correction_event`). Et métriques fermées, même liste que le CHECK de 0006.
@@ -76,6 +79,11 @@ fn account_id_ok(s: &str) -> bool {
 /// Username GitLab raisonnable : 1 à 64 caractères parmi lettres, chiffres, `.`, `_`, `-`.
 fn username_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Identifiant de modèle OpenCode borné et sûr (même liste que le CHECK de 0007).
+fn model_name_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
 }
 
 #[derive(Clone)]
@@ -183,6 +191,8 @@ pub struct Payload {
     thread_opens: Vec<RawThreadOpen>,
     #[serde(default)]
     conso_days: Vec<RawConsoDay>,
+    #[serde(default)]
+    opencode_days: Vec<RawOpenCodeDay>,
     #[serde(default)]
     correction_days: Vec<RawCorrectionDay>,
 }
@@ -326,6 +336,24 @@ struct RawConsoDay {
     sessions: i32,
 }
 
+/// Agrégat quotidien OpenCode (migration 0007) : une ligne (jour, projet, modèle) = valeurs absolues du jour.
+/// `written_tokens` = input + cache.write + output (cache.read exclu) ; reasoning et cache.read sont des stats à part.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RawOpenCodeDay {
+    day: NaiveDate,
+    project: String,
+    model: String,
+    written_tokens: i64,
+    output_tokens: i64,
+    #[serde(default)]
+    reasoning_tokens: i64,
+    #[serde(default)]
+    cache_read_tokens: i64,
+    calls: i32,
+    sessions: i32,
+}
+
 /// Agrégat quotidien de corrections IA (migration 0006) : une ligne (jour, feature, metric) = valeur
 /// absolue du jour, produite par le collecteur depuis des agrégats SQL de la base djust-sales (aucun
 /// contenu, aucun identifiant métier ne transite). L'ingest écrase, il n'additionne jamais.
@@ -388,8 +416,8 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             return err("error_class invalide (a-z _, ≤ 24)");
         }
     }
-    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len() + p.conso_days.len() + p.correction_days.len();
-    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len(), p.conso_days.len(), p.correction_days.len()].iter().any(|n| *n > MAX_ROWS) {
+    let total = p.epics.len() + p.tickets.len() + p.ticket_events.len() + p.epic_days.len() + p.mrs.len() + p.items.len() + p.decisions.len() + p.thread_closures.len() + p.thread_opens.len() + p.conso_days.len() + p.opencode_days.len() + p.correction_days.len();
+    if [p.epics.len(), p.tickets.len(), p.ticket_events.len(), p.epic_days.len(), p.mrs.len(), p.items.len(), p.decisions.len(), p.thread_closures.len(), p.thread_opens.len(), p.conso_days.len(), p.opencode_days.len(), p.correction_days.len()].iter().any(|n| *n > MAX_ROWS) {
         return Err(format!("trop de lignes (≤ {MAX_ROWS} par liste)"));
     }
     for e in &mut p.epics {
@@ -514,6 +542,29 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         }
     }
     {
+        // Conso OpenCode : projet et modèle fermés/bornés, valeurs bornées, doublon (jour, projet, modèle) refusé.
+        let mut seen = std::collections::HashSet::new();
+        for c in &p.opencode_days {
+            if !OPENCODE_PROJECTS.contains(&c.project.as_str()) {
+                return err("opencode invalide (projet chef, moogle ou autre)");
+            }
+            if !model_name_ok(&c.model) {
+                return err("opencode invalide (modèle 1..64 caractères A-Za-z0-9._:/-)");
+            }
+            if !(0..=MAX_CONSO_TOKENS).contains(&c.written_tokens) || !(0..=MAX_CONSO_TOKENS).contains(&c.output_tokens)
+                || !(0..=MAX_CONSO_TOKENS).contains(&c.reasoning_tokens) || !(0..=MAX_CONSO_TOKENS).contains(&c.cache_read_tokens)
+            {
+                return err("opencode invalide (tokens hors bornes)");
+            }
+            if !(0..=MAX_CONSO_CALLS).contains(&i64::from(c.calls)) || !(0..=MAX_CONSO_SESSIONS).contains(&i64::from(c.sessions)) {
+                return err("opencode invalide (calls ou sessions hors bornes)");
+            }
+            if !seen.insert((c.day, c.project.clone(), c.model.clone())) {
+                return err("opencode invalide (jour, projet et modèle en double)");
+            }
+        }
+    }
+    {
         // Corrections IA : feature et metric fermées, valeur bornée, doublon (jour, feature, metric) refusé.
         let mut seen = std::collections::HashSet::new();
         for c in &p.correction_days {
@@ -534,7 +585,8 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
     let rows = json!({
         "epics": p.epics, "tickets": p.tickets, "events": p.ticket_events, "days": p.epic_days,
         "mrs": p.mrs, "items": p.items, "decisions": p.decisions, "thread_closures": p.thread_closures,
-        "thread_opens": p.thread_opens, "conso_days": p.conso_days, "correction_days": p.correction_days,
+        "thread_opens": p.thread_opens, "conso_days": p.conso_days, "opencode_days": p.opencode_days,
+        "correction_days": p.correction_days,
     });
     Ok(Clean { payload: p, rows, total })
 }
@@ -627,6 +679,14 @@ const SQL_CONSO: &str = "INSERT INTO board.conso_day (day, family, written_token
     ON CONFLICT (day, family) DO UPDATE SET written_tokens = EXCLUDED.written_tokens, output_tokens = EXCLUDED.output_tokens,
         calls = EXCLUDED.calls, sessions = EXCLUDED.sessions, updated_at = now()";
 
+// Agrégat OpenCode par (jour, projet, modèle), valeur absolue du jour envoyée par le collecteur : écrase, n'additionne jamais.
+const SQL_CONSO_OPENCODE: &str = "INSERT INTO board.conso_opencode_day (day, project, model, written_tokens, output_tokens, reasoning_tokens, cache_read_tokens, calls, sessions, updated_at)
+    SELECT day, project, model, written_tokens, output_tokens, reasoning_tokens, cache_read_tokens, calls, sessions, now()
+    FROM jsonb_to_recordset($1::jsonb) AS x(day date, project text, model text, written_tokens bigint, output_tokens bigint, reasoning_tokens bigint, cache_read_tokens bigint, calls int, sessions int)
+    ON CONFLICT (day, project, model) DO UPDATE SET written_tokens = EXCLUDED.written_tokens, output_tokens = EXCLUDED.output_tokens,
+        reasoning_tokens = EXCLUDED.reasoning_tokens, cache_read_tokens = EXCLUDED.cache_read_tokens,
+        calls = EXCLUDED.calls, sessions = EXCLUDED.sessions, updated_at = now()";
+
 // Agrégat corrections IA par (jour, feature, metric), valeur absolue de la fenêtre envoyée par le collecteur :
 // écrase, n'additionne jamais.
 const SQL_CORRECTIONS: &str = "INSERT INTO board.correction_day (day, feature, metric, value, updated_at)
@@ -667,6 +727,7 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
     sqlx::query(SQL_THREAD_CLOSURES).bind(&c.rows["thread_closures"]).execute(&mut *tx).await?;
     sqlx::query(SQL_THREAD_OPENS).bind(&c.rows["thread_opens"]).execute(&mut *tx).await?;
     sqlx::query(SQL_CONSO).bind(&c.rows["conso_days"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_CONSO_OPENCODE).bind(&c.rows["opencode_days"]).execute(&mut *tx).await?;
     sqlx::query(SQL_CORRECTIONS).bind(&c.rows["correction_days"]).execute(&mut *tx).await?;
     sqlx::query(SQL_SOURCE)
         .bind(&p.source).bind(&p.status).bind(p.data_as_of).bind(&p.error_class).bind(p.every_seconds).bind(c.total as i32)
@@ -1145,6 +1206,21 @@ pub struct ConsoRow {
     pub sessions: i32,
 }
 
+/// Consommation OpenCode quotidienne par (jour, projet, modèle) — migration 0007.
+/// `written_tokens` = input + cache.write + output (cache.read exclu) ; reasoning/cache_read à part.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OpenCodeRow {
+    pub day: NaiveDate,
+    pub project: String,
+    pub model: String,
+    pub written_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub calls: i32,
+    pub sessions: i32,
+}
+
 /// Lundi de la semaine de `today` (Paris, côté appelant).
 pub fn monday_of(today: NaiveDate) -> NaiveDate {
     today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64)
@@ -1243,9 +1319,219 @@ pub fn assemble_conso(today: NaiveDate, start: NaiveDate, rows: &[ConsoRow]) -> 
     })
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct OcAgg {
+    written: i64,
+    output: i64,
+    reasoning: i64,
+    cache_read: i64,
+    calls: i64,
+    sessions: i64,
+}
+
+impl OcAgg {
+    fn add_row(&mut self, r: &OpenCodeRow) {
+        self.written += r.written_tokens;
+        self.output += r.output_tokens;
+        self.reasoning += r.reasoning_tokens;
+        self.cache_read += r.cache_read_tokens;
+        self.calls += i64::from(r.calls);
+        self.sessions += i64::from(r.sessions);
+    }
+    fn add(&mut self, o: &OcAgg) {
+        self.written += o.written;
+        self.output += o.output;
+        self.reasoning += o.reasoning;
+        self.cache_read += o.cache_read;
+        self.calls += o.calls;
+        self.sessions += o.sessions;
+    }
+    fn fields(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("written_tokens".into(), json!(self.written));
+        m.insert("output_tokens".into(), json!(self.output));
+        m.insert("reasoning_tokens".into(), json!(self.reasoning));
+        m.insert("cache_read_tokens".into(), json!(self.cache_read));
+        m.insert("calls".into(), json!(self.calls));
+        m.insert("sessions".into(), json!(self.sessions));
+        m
+    }
+    fn json(&self) -> Value {
+        Value::Object(self.fields())
+    }
+}
+
+fn oc_totals_json(
+    all: &OcAgg,
+    projects: &BTreeMap<String, OcAgg>,
+    models: &BTreeMap<String, OcAgg>,
+    model_projects: &BTreeMap<(String, String), OcAgg>,
+    measured_days: i64,
+) -> Value {
+    let mut proj = Map::new();
+    for p in OPENCODE_PROJECTS {
+        proj.insert(p.to_string(), projects.get(p).copied().unwrap_or_default().json());
+    }
+    let mut mods = Map::new();
+    for (m, agg) in models {
+        let mut mp = Map::new();
+        for p in OPENCODE_PROJECTS {
+            mp.insert(p.to_string(), model_projects.get(&(m.clone(), p.to_string())).copied().unwrap_or_default().json());
+        }
+        let mut obj = agg.fields();
+        obj.insert("projects".into(), Value::Object(mp));
+        mods.insert(m.clone(), Value::Object(obj));
+    }
+    let mut out = all.fields();
+    out.insert("measured_days".into(), json!(measured_days));
+    out.insert("projects".into(), Value::Object(proj));
+    out.insert("models".into(), Value::Object(mods));
+    Value::Object(out)
+}
+
+/// Bloc `opencode` de GET /board/conso : jours × projet × modèle + totaux fenêtre/semaine.
+/// Les jours sans donnée restent zéro-remplis avec `measured: false` (jamais un zéro inventé).
+/// Sessions d'un jour = distinctes depuis la ligne conso_day family='opencode' quand elle existe
+/// (sinon somme des cellules, repli documenté) ; sessions par projet/modèle = somme des cellules
+/// (peuvent se recouper si une même session change de modèle le même jour).
+pub fn assemble_opencode(today: NaiveDate, start: NaiveDate, rows: &[OpenCodeRow], conso_rows: &[ConsoRow]) -> Value {
+    use std::collections::BTreeMap;
+    let start = if start > today { today } else { start };
+    let monday = monday_of(today);
+    let mut cells: BTreeMap<(NaiveDate, String, String), OcAgg> = BTreeMap::new();
+    for r in rows {
+        cells.entry((r.day, r.project.clone(), r.model.clone())).or_default().add_row(r);
+    }
+    let oc_family: BTreeMap<NaiveDate, &ConsoRow> = conso_rows.iter().filter(|r| r.family == "opencode").map(|r| (r.day, r)).collect();
+    let mut tot = OcAgg::default();
+    let mut wk = OcAgg::default();
+    let mut tot_p: BTreeMap<String, OcAgg> = BTreeMap::new();
+    let mut wk_p: BTreeMap<String, OcAgg> = BTreeMap::new();
+    let mut tot_m: BTreeMap<String, OcAgg> = BTreeMap::new();
+    let mut wk_m: BTreeMap<String, OcAgg> = BTreeMap::new();
+    let mut tot_mp: BTreeMap<(String, String), OcAgg> = BTreeMap::new();
+    let mut wk_mp: BTreeMap<(String, String), OcAgg> = BTreeMap::new();
+    let mut tot_md = 0i64;
+    let mut wk_md = 0i64;
+    let mut days: Vec<Value> = Vec::new();
+    let mut d = start;
+    loop {
+        if d > today {
+            break;
+        }
+        let day_cells: Vec<((String, String), OcAgg)> = cells
+            .iter()
+            .filter(|((day, _, _), _)| *day == d)
+            .map(|((_, p, m), a)| ((p.clone(), m.clone()), *a))
+            .collect();
+        let has_cells = !day_cells.is_empty();
+        let fam = oc_family.get(&d).copied();
+        let measured = has_cells || fam.is_some();
+        let cells_sum = day_cells.iter().fold(OcAgg::default(), |mut acc, (_, a)| {
+            acc.add(a);
+            acc
+        });
+        let (day_all, day_sessions) = match (has_cells, fam) {
+            (true, Some(f)) => (OcAgg { sessions: i64::from(f.sessions), ..cells_sum }, i64::from(f.sessions)),
+            (true, None) => (cells_sum, cells_sum.sessions),
+            (false, Some(f)) => (
+                OcAgg {
+                    written: f.written_tokens,
+                    output: f.output_tokens,
+                    calls: i64::from(f.calls),
+                    sessions: i64::from(f.sessions),
+                    ..OcAgg::default()
+                },
+                i64::from(f.sessions),
+            ),
+            (false, None) => (OcAgg::default(), 0),
+        };
+        let mut proj_models: BTreeMap<String, BTreeMap<String, OcAgg>> = BTreeMap::new();
+        let mut model_projs: BTreeMap<String, BTreeMap<String, OcAgg>> = BTreeMap::new();
+        for ((p, m), a) in &day_cells {
+            proj_models.entry(p.clone()).or_default().insert(m.clone(), *a);
+            model_projs.entry(m.clone()).or_default().insert(p.clone(), *a);
+        }
+        let mut proj_map = Map::new();
+        for p in OPENCODE_PROJECTS {
+            let mut models_json = Map::new();
+            let mut p_agg = OcAgg::default();
+            if let Some(mm) = proj_models.get(p) {
+                for (m, a) in mm {
+                    p_agg.add(a);
+                    models_json.insert(m.clone(), a.json());
+                }
+            }
+            let mut obj = p_agg.fields();
+            obj.insert("models".into(), Value::Object(models_json));
+            proj_map.insert(p.to_string(), Value::Object(obj));
+        }
+        let mut models_map = Map::new();
+        for (m, pm) in &model_projs {
+            let mut p_json = Map::new();
+            let mut m_agg = OcAgg::default();
+            for p in OPENCODE_PROJECTS {
+                let a = pm.get(p).copied().unwrap_or_default();
+                m_agg.add(&a);
+                p_json.insert(p.to_string(), a.json());
+            }
+            let mut obj = m_agg.fields();
+            obj.insert("projects".into(), Value::Object(p_json));
+            models_map.insert(m.clone(), Value::Object(obj));
+        }
+        if measured {
+            tot.add(&day_all);
+            tot_md += 1;
+            if d >= monday {
+                wk.add(&day_all);
+                wk_md += 1;
+            }
+        }
+        for ((p, m), a) in &day_cells {
+            tot_p.entry(p.clone()).or_default().add(a);
+            tot_m.entry(m.clone()).or_default().add(a);
+            tot_mp.entry((m.clone(), p.clone())).or_default().add(a);
+            if d >= monday {
+                wk_p.entry(p.clone()).or_default().add(a);
+                wk_m.entry(m.clone()).or_default().add(a);
+                wk_mp.entry((m.clone(), p.clone())).or_default().add(a);
+            }
+        }
+        let mut obj = day_all.fields();
+        obj.insert("day".into(), json!(d.to_string()));
+        obj.insert("date".into(), json!(d.to_string()));
+        obj.insert("label".into(), json!(format!("{} {:02}/{:02}", JOURS[d.weekday().num_days_from_monday() as usize], d.day(), d.month())));
+        obj.insert("measured".into(), json!(measured));
+        obj.insert("sessions".into(), json!(day_sessions));
+        obj.insert("projects".into(), Value::Object(proj_map));
+        obj.insert("models".into(), Value::Object(models_map));
+        days.push(Value::Object(obj));
+        d = match d.succ_opt() {
+            Some(n) => n,
+            None => break,
+        };
+    }
+    json!({
+        "schema_version": 1,
+        "days": days,
+        "totals": oc_totals_json(&tot, &tot_p, &tot_m, &tot_mp, tot_md),
+        "week_totals": oc_totals_json(&wk, &wk_p, &wk_m, &wk_mp, wk_md),
+    })
+}
+
+pub fn assemble_conso_response(today: NaiveDate, start: NaiveDate, rows: &[ConsoRow], open_rows: &[OpenCodeRow]) -> Value {
+    let mut body = assemble_conso(today, start, rows);
+    body["opencode"] = assemble_opencode(today, start, open_rows, rows);
+    body
+}
+
 const SQL_CONSO_DAY: &str = "SELECT day, family, written_tokens, output_tokens, calls, sessions
     FROM board.conso_day WHERE day >= $1 AND day <= $2 ORDER BY day, family";
-const SQL_CONSO_MIN_DAY: &str = "SELECT min(day) FROM board.conso_day WHERE day <= $1";
+const SQL_OPENCODE_DAY: &str = "SELECT day, project, model, written_tokens, output_tokens, reasoning_tokens, cache_read_tokens, calls, sessions
+    FROM board.conso_opencode_day WHERE day >= $1 AND day <= $2 ORDER BY day, project, model";
+// Le prolongement par défaut suit les jours Claude mesurés : une ligne `opencode` (historique
+// OpenCode complet, sans corrélation Claude) n'élargit pas la fenêtre par défaut à 60 jours.
+const SQL_CONSO_MIN_DAY: &str = "SELECT min(day) FROM board.conso_day WHERE family <> 'opencode' AND day <= $1";
 
 async fn conso(State(s): State<BoardState>, headers: HeaderMap, Query(params): Query<ConsoParams>) -> Result<Json<Value>, AppError> {
     guard_jwt(&headers).await?;
@@ -1263,7 +1549,14 @@ async fn conso(State(s): State<BoardState>, headers: HeaderMap, Query(params): Q
         }
     };
     let rows: Vec<ConsoRow> = sqlx::query_as(SQL_CONSO_DAY).bind(start).bind(today).fetch_all(pool).await?;
-    Ok(Json(with_server_time(assemble_conso(today, start, &rows))))
+    // Migration 0007 non jouée (table absente) : bloc opencode vide plutôt qu'un 500 qui
+    // emporterait aussi la conso Claude. Toute autre erreur remonte.
+    let open_rows: Vec<OpenCodeRow> = match sqlx::query_as(SQL_OPENCODE_DAY).bind(start).bind(today).fetch_all(pool).await {
+        Ok(v) => v,
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("42P01") => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Json(with_server_time(assemble_conso_response(today, start, &rows, &open_rows))))
 }
 
 // ── qualité quotidienne (section Qualité de la page Semaine) ────────────────────
@@ -1940,6 +2233,177 @@ mod tests {
         assert_eq!(v2["days"][0]["opencode_sessions"], 3);
         assert_eq!(v2["totals"]["written_tokens"], 0);
         assert_eq!(v2["totals"]["haiku_share"], Value::Null);
+    }
+
+    // ── consommation OpenCode (migration 0007) ──
+
+    fn ocrow(day: &str, project: &str, model: &str, written: i64, output: i64, calls: i32, sessions: i32) -> OpenCodeRow {
+        OpenCodeRow {
+            day: d(day), project: project.into(), model: model.into(), written_tokens: written, output_tokens: output,
+            reasoning_tokens: 0, cache_read_tokens: 0, calls, sessions,
+        }
+    }
+
+    #[test]
+    fn opencode_accepte_absent_ou_present_et_compte_dans_total() {
+        // Rétrocompatibilité : payload sans opencode_days accepté tel quel (collecteurs antérieurs).
+        assert_eq!(validate(&base(json!({}))).unwrap().total, 0);
+        let c = validate(&base(json!({
+            "opencode_days": [
+                { "day": "2026-12-15", "project": "chef", "model": "deepseek-v4.1-flash", "written_tokens": 100, "output_tokens": 10, "reasoning_tokens": 2, "cache_read_tokens": 50, "calls": 3, "sessions": 2 },
+            ],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 1);
+        assert_eq!(c.rows["opencode_days"][0]["project"], "chef");
+        assert_eq!(c.rows["opencode_days"][0]["model"], "deepseek-v4.1-flash");
+        // reasoning/cache_read optionnels : 0 par défaut, jamais refusés.
+        let c2 = validate(&base(json!({
+            "opencode_days": [
+                { "day": "2026-12-15", "project": "moogle", "model": "glm-5.2", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 },
+            ],
+        })))
+        .unwrap();
+        assert_eq!(c2.rows["opencode_days"][0]["reasoning_tokens"], 0);
+        assert_eq!(c2.rows["opencode_days"][0]["cache_read_tokens"], 0);
+    }
+
+    #[test]
+    fn opencode_refuse_projet_modele_bornes_doublon_et_champ_en_trop() {
+        let one = |v: Value| validate(&base(json!({ "opencode_days": [v] }))).is_err();
+        let ok = |k: &str, val: Value| {
+            let mut o = json!({ "day": "2026-12-15", "project": "chef", "model": "glm-5.2", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 });
+            o[k] = val;
+            o
+        };
+        assert!(one(ok("project", json!("gpt"))));
+        assert!(one(ok("project", json!("Chef"))));
+        assert!(one(ok("model", json!(""))));
+        assert!(one(ok("model", json!("a b"))));
+        assert!(one(ok("model", json!("x".repeat(65)))));
+        assert!(one(ok("written_tokens", json!(-1))));
+        assert!(one(ok("output_tokens", json!(-1))));
+        assert!(one(ok("reasoning_tokens", json!(-1))));
+        assert!(one(ok("cache_read_tokens", json!(-1))));
+        assert!(one(ok("written_tokens", json!(1_000_000_000_001_i64))));
+        assert!(one(ok("calls", json!(-1))));
+        assert!(one(ok("calls", json!(10_000_001))));
+        assert!(one(ok("sessions", json!(1_000_001))));
+        assert!(one(ok("note", json!("texte libre"))));
+        assert!(validate(&base(json!({
+            "opencode_days": [
+                { "day": "2026-12-15", "project": "chef", "model": "glm-5.2", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 },
+                { "day": "2026-12-15", "project": "chef", "model": "glm-5.2", "written_tokens": 2, "output_tokens": 2, "calls": 2, "sessions": 2 },
+            ],
+        })))
+        .is_err());
+        // Même jour, autre modèle ou autre projet : accepté.
+        assert!(validate(&base(json!({
+            "opencode_days": [
+                { "day": "2026-12-15", "project": "chef", "model": "glm-5.2", "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 },
+                { "day": "2026-12-15", "project": "chef", "model": "deepseek-v4.1-flash", "written_tokens": 2, "output_tokens": 2, "calls": 2, "sessions": 2 },
+                { "day": "2026-12-15", "project": "moogle", "model": "glm-5.2", "written_tokens": 3, "output_tokens": 3, "calls": 3, "sessions": 3 },
+            ],
+        })))
+        .is_ok());
+        assert!(SQL_CONSO_OPENCODE.contains("board.conso_opencode_day"));
+        assert!(SQL_CONSO_OPENCODE.contains("ON CONFLICT (day, project, model)"));
+        assert!(SQL_OPENCODE_DAY.contains("board.conso_opencode_day"));
+        assert!(SQL_CONSO_MIN_DAY.contains("family <> 'opencode'"));
+    }
+
+    #[test]
+    fn opencode_assemble_jours_partiels_projets_modeles_et_totaux() {
+        // Fenêtre sam. 12 → mar. 15 : dim. 13 sans donnée (zéro-rempli, non mesuré), semaine = lun. 14 → mar. 15.
+        let rows = vec![
+            OpenCodeRow { reasoning_tokens: 2, cache_read_tokens: 50, ..ocrow("2026-12-15", "chef", "deepseek-v4.1-flash", 100, 10, 3, 2) },
+            ocrow("2026-12-15", "chef", "glm-5.2", 40, 4, 1, 1),
+            ocrow("2026-12-15", "moogle", "deepseek-v4.1-flash", 30, 3, 1, 1),
+            ocrow("2026-12-14", "autre", "big-pickle", 5, 1, 1, 1),
+            ocrow("2026-12-12", "moogle", "muse-ember-1.1-free", 9, 1, 1, 1),
+        ];
+        let conso_rows = vec![
+            crow("2026-12-15", "opencode", 170, 17, 5, 3), // distincts tous projets/modèles = 3, pas la somme 4 des cellules
+            crow("2026-12-12", "opencode", 9, 1, 1, 1),
+        ];
+        let v = assemble_opencode(d("2026-12-15"), d("2026-12-12"), &rows, &conso_rows);
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 4);
+        assert_eq!(days[0]["day"], "2026-12-12");
+        assert_eq!(days[0]["written_tokens"], 9);
+        // Dimanche 13 : aucune donnée → non mesuré, zéros, jamais un 0 inventé.
+        assert_eq!(days[1]["measured"], false);
+        assert_eq!(days[1]["written_tokens"], 0);
+        assert_eq!(days[1]["sessions"], 0);
+        // Lundi 14 : pas de ligne conso opencode → repli documenté = somme des sessions cellules (1).
+        assert_eq!(days[2]["measured"], true);
+        assert_eq!(days[2]["written_tokens"], 5);
+        assert_eq!(days[2]["sessions"], 1);
+        // Mardi 15 : sessions du jour depuis conso_day family='opencode' (3), ventilation projets/modèles.
+        let d15 = &days[3];
+        assert_eq!(d15["measured"], true);
+        assert_eq!(d15["written_tokens"], 170);
+        assert_eq!(d15["output_tokens"], 17);
+        assert_eq!(d15["reasoning_tokens"], 2);
+        assert_eq!(d15["cache_read_tokens"], 50);
+        assert_eq!(d15["calls"], 5);
+        assert_eq!(d15["sessions"], 3);
+        assert_eq!(d15["projects"]["chef"]["written_tokens"], 140);
+        assert_eq!(d15["projects"]["chef"]["models"]["deepseek-v4.1-flash"]["written_tokens"], 100);
+        assert_eq!(d15["projects"]["chef"]["models"]["glm-5.2"]["written_tokens"], 40);
+        assert_eq!(d15["projects"]["moogle"]["written_tokens"], 30);
+        assert_eq!(d15["projects"]["autre"]["written_tokens"], 0);
+        assert_eq!(d15["models"]["deepseek-v4.1-flash"]["written_tokens"], 130);
+        assert_eq!(d15["models"]["deepseek-v4.1-flash"]["projects"]["chef"]["written_tokens"], 100);
+        assert_eq!(d15["models"]["deepseek-v4.1-flash"]["projects"]["moogle"]["written_tokens"], 30);
+        // Totaux fenêtre (12→15) et semaine (14→15 seulement).
+        assert_eq!(v["totals"]["written_tokens"], 184);
+        assert_eq!(v["totals"]["sessions"], 5);
+        assert_eq!(v["totals"]["measured_days"], 3);
+        assert_eq!(v["totals"]["projects"]["chef"]["written_tokens"], 140);
+        assert_eq!(v["totals"]["projects"]["moogle"]["written_tokens"], 39);
+        assert_eq!(v["totals"]["projects"]["autre"]["written_tokens"], 5);
+        assert_eq!(v["totals"]["models"]["deepseek-v4.1-flash"]["written_tokens"], 130);
+        assert_eq!(v["totals"]["models"]["muse-ember-1.1-free"]["written_tokens"], 9);
+        assert_eq!(v["week_totals"]["written_tokens"], 175);
+        assert_eq!(v["week_totals"]["sessions"], 4);
+        assert_eq!(v["week_totals"]["measured_days"], 2);
+        assert_eq!(v["week_totals"]["projects"]["moogle"]["written_tokens"], 30);
+        assert_eq!(v["week_totals"]["projects"]["autre"]["written_tokens"], 5);
+    }
+
+    #[test]
+    fn conso_response_garde_totaux_claude_et_expose_opencode() {
+        let conso_rows = vec![
+            crow("2026-12-15", "sonnet", 50, 5, 2, 1),
+            crow("2026-12-15", "haiku", 50, 5, 2, 1),
+            crow("2026-12-15", "total", 100, 10, 4, 2),
+            crow("2026-12-15", "opencode", 999, 88, 42, 11),
+        ];
+        let open_rows = vec![
+            OpenCodeRow { reasoning_tokens: 3, cache_read_tokens: 7, ..ocrow("2026-12-15", "chef", "deepseek-v4.1-flash", 200, 20, 2, 2) },
+        ];
+        let v = assemble_conso_response(d("2026-12-15"), d("2026-12-14"), &conso_rows, &open_rows);
+        // Conso Claude inchangée : la ligne opencode et le bloc opencode n'entrent dans aucun total Claude.
+        assert_eq!(v["days"][1]["written_tokens"], 100);
+        assert_eq!(v["days"][1]["opencode_sessions"], 11);
+        assert_eq!(v["totals"]["written_tokens"], 100);
+        assert_eq!(v["totals"]["haiku_share"], 0.5);
+        assert_eq!(v["week_totals"]["written_tokens"], 100);
+        // Bloc opencode présent avec les jours de la fenêtre, même avant toute donnée.
+        assert_eq!(v["opencode"]["days"].as_array().unwrap().len(), 2);
+        assert_eq!(v["opencode"]["days"][0]["measured"], false);
+        assert_eq!(v["opencode"]["days"][1]["measured"], true);
+        assert_eq!(v["opencode"]["days"][1]["written_tokens"], 200);
+        assert_eq!(v["opencode"]["days"][1]["sessions"], 11); // distincts depuis conso_day family='opencode'
+        assert_eq!(v["opencode"]["totals"]["written_tokens"], 200);
+        assert_eq!(v["opencode"]["totals"]["projects"]["chef"]["written_tokens"], 200);
+        assert_eq!(v["opencode"]["totals"]["models"]["deepseek-v4.1-flash"]["calls"], 2);
+        // Sans aucun jour opencode dans la fenêtre : bloc présent, tous non mesurés.
+        let empty = assemble_conso_response(d("2026-12-15"), d("2026-12-15"), &[crow("2026-12-15", "sonnet", 1, 1, 1, 1)], &[]);
+        assert_eq!(empty["opencode"]["days"][0]["measured"], false);
+        assert_eq!(empty["opencode"]["totals"]["measured_days"], 0);
+        assert_eq!(empty["opencode"]["totals"]["written_tokens"], 0);
     }
 
     // ── qualité quotidienne (migration 0005) ──
