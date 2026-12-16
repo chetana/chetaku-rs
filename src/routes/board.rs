@@ -1,7 +1,7 @@
 //! Vue par epic de job-dashboard : schéma `board` de la base `chef`, rôle dédié `board_app` (BOARD_DATABASE_URL).
 //! Écriture : `POST /board/ingest`, jeton dédié BOARD_INGEST_TOKEN (distinct de RUNS_WRITE_TOKEN), métadonnées validées une à une.
-//! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures`, `GET /board/week-metrics`
-//! et `GET /board/conso`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
+//! Lecture : `GET /board/epics`, `GET /board/week`, `GET /board/thread-closures`, `GET /board/week-metrics`,
+//! `GET /board/conso` et `GET /board/quality`, JWT Logto + liste blanche uniquement (jamais le jeton machine). Sans configuration → 404.
 //! Les deux compteurs acceptent `?scope=me|team` (défaut `me`, voir `Scope`) et renvoient le scope servi.
 //! Conso : agrégats quotidiens par famille (migration 0004), écrit = entrée hors cache_read + sortie.
 
@@ -42,6 +42,19 @@ const CACHE_TTL: Duration = Duration::from_secs(10);
 /// `ME_AUTHOR` = username GitLab ; `ME_ASSIGNEE` = nom affiché Jira de l'assigné courant.
 pub const ME_AUTHOR: &str = "yin_c";
 pub const ME_ASSIGNEE: &str = "Chetana YIN";
+
+/// Qualité (migration 0005) : accountId Jira de Matthieu, auteur des transitions
+/// « validés » (vers Terminé/Done) et « retours recette » de la section Qualité.
+/// Même constante que côté Semaine (skill semaine-djust-sales) : c'est l'auteur
+/// de la transition, lu dans le cache `trans[].by`, pas l'assigné du ticket.
+pub const MATTHIEU_ACCOUNT_ID: &str = "622f32ff6a682400696f866a";
+
+/// accountId Jira raisonnable : 1 à 64 caractères parmi lettres, chiffres, `.`, `_`, `-`, `:`.
+/// Couvre les deux formes observées dans le cache Semaine : hexadécimal nu (24 car.) et
+/// préfixe « 712020: » suivi d'un UUID.
+fn account_id_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
 
 /// Username GitLab raisonnable : 1 à 64 caractères parmi lettres, chiffres, `.`, `_`, `-`.
 fn username_ok(s: &str) -> bool {
@@ -84,6 +97,7 @@ fn router_with(state: BoardState) -> Router<PgPool> {
         .route("/board/thread-closures", get(thread_closures))
         .route("/board/week-metrics", get(week_metrics))
         .route("/board/conso", get(conso))
+        .route("/board/quality", get(quality))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
         .with_state(state)
@@ -187,6 +201,10 @@ struct RawEvent {
     at: DateTime<Utc>,
     from_status: String,
     to_status: String,
+    /// accountId Jira de l'auteur (cache Semaine `trans[].by`) ; absent ou null = inconnu,
+    /// accepté pendant la fenêtre de déploiement (collecteur antérieur à 0005).
+    #[serde(default)]
+    author_account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -367,6 +385,9 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         if !ticket_key(&e.ticket_key) || e.from_status.is_empty() || e.to_status.is_empty() {
             return err("transition invalide");
         }
+        if e.author_account_id.as_deref().is_some_and(|a| !account_id_ok(a)) {
+            return err("transition invalide (author_account_id illisible)");
+        }
         e.from_status = clip(&e.from_status, 40);
         e.to_status = clip(&e.to_status, 40);
     }
@@ -496,9 +517,18 @@ const SQL_TICKETS: &str = "INSERT INTO board.ticket (ticket_key, epic_key, statu
         assignee = EXCLUDED.assignee,
         observed_at = EXCLUDED.observed_at, origin = EXCLUDED.origin";
 
-const SQL_EVENTS: &str = "INSERT INTO board.ticket_status_event (ticket_key, at, from_status, to_status)
-    SELECT ticket_key, at, from_status, to_status FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, at timestamptz, from_status text, to_status text)
+const SQL_EVENTS: &str = "INSERT INTO board.ticket_status_event (ticket_key, at, from_status, to_status, author_account_id)
+    SELECT ticket_key, at, from_status, to_status, author_account_id FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, at timestamptz, from_status text, to_status text, author_account_id text)
     ON CONFLICT DO NOTHING";
+
+// Backfill d'auteur (migration 0005) : une ligne déjà en base (PK ticket_key, at, to_status)
+// reçoit son author_account_id quand le renvoi le porte ; un renvoi sans auteur (null) ne
+// touche à rien, jamais d'écrasement d'un auteur connu par NULL. Séparé de SQL_EVENTS pour
+// garder l'insertion en DO NOTHING (tolère les doublons internes au payload).
+const SQL_EVENTS_AUTHOR: &str = "UPDATE board.ticket_status_event e SET author_account_id = x.author_account_id
+    FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, at timestamptz, to_status text, author_account_id text)
+    WHERE e.ticket_key = x.ticket_key AND e.at = x.at AND e.to_status = x.to_status
+      AND x.author_account_id IS NOT NULL AND e.author_account_id IS DISTINCT FROM x.author_account_id";
 
 // Une mesure n'est jamais écrasée par une reconstruction ou un import.
 const SQL_DAYS: &str = "INSERT INTO board.epic_day (day, epic_key, source, counts)
@@ -572,6 +602,7 @@ async fn ingest(State(s): State<BoardState>, headers: HeaderMap, body: axum::bod
     sqlx::query(SQL_EPIC_REFS).bind(&c.rows).execute(&mut *tx).await?;
     sqlx::query(SQL_TICKETS).bind(&c.rows["tickets"]).execute(&mut *tx).await?;
     sqlx::query(SQL_EVENTS).bind(&c.rows["events"]).execute(&mut *tx).await?;
+    sqlx::query(SQL_EVENTS_AUTHOR).bind(&c.rows["events"]).execute(&mut *tx).await?;
     sqlx::query(SQL_DAYS).bind(&c.rows["days"]).execute(&mut *tx).await?;
     sqlx::query(SQL_MRS).bind(&c.rows["mrs"]).execute(&mut *tx).await?;
     sqlx::query(SQL_ITEMS).bind(&c.rows["items"]).execute(&mut *tx).await?;
@@ -1177,6 +1208,144 @@ async fn conso(State(s): State<BoardState>, headers: HeaderMap, Query(params): Q
     Ok(Json(with_server_time(assemble_conso(today, start, &rows))))
 }
 
+// ── qualité quotidienne (section Qualité de la page Semaine) ────────────────────
+// Endpoint séparé de /board/week (même garde JWT) : tant que la migration 0005 n'est pas
+// jouée (colonne author_account_id absente) ou la route pas déployée, la section s'affiche
+// en « pas encore disponible » sans casser la page — comme Conso.
+// Définitions, par jour de Paris et par transition comptée (ticket_status_event, SQL) :
+//   validated_matthieu  transitions vers Terminé/Done (board.bucket) par Matthieu ;
+//   returns_matthieu    transitions vers « Retour recette » par Matthieu, dédupliquées comme
+//                       l'alerte retours de fond de build-semaine.py : deux passages du même
+//                       auteur sur le même ticket à moins de 10 minutes = un seul retour compté
+//                       (chaînage sur le passage précédent, gardé ou non). Les validés ne sont
+//                       pas dédupliqués. Portée : toutes les transitions vers Retour recette par
+//                       Matthieu (le filtre de départs Livré/To Do/Terminé propre à
+//                       retours_de_fond n'est pas repris ici ; sur la fenêtre vérifiée
+//                       08→15/12 les deux périmètres donnent le même compte) ;
+//   delivered_all       transitions vers « Livré (Dev) », tous auteurs (inconnu inclus) ;
+//   delivered_matthieu  idem, par Matthieu seul.
+//   ratio_pct           retours Matthieu / livrés tous auteurs × 100 (null si livrés = 0).
+// Un jour est *mesuré* s'il contient au moins une transition avec auteur connu : avant le
+// backfill, les jours 100 % sans auteur (et les jours sans aucune transition) répondent
+// measured=false — jamais un 0 inventé, le front affiche « non mesuré ». Les totaux ne
+// somment que les jours mesurés (même périmètre pour le numérateur et le dénominateur).
+// Fenêtre calendaire glissante : `?days=N` = N derniers jours finissant aujourd'hui (Paris),
+// borné 1..60, défaut 14 (clamp_days, jamais de 400).
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct QualityRow {
+    pub day: NaiveDate,
+    pub validated_matthieu: i32,
+    pub returns_matthieu: i32,
+    pub delivered_all: i32,
+    pub delivered_matthieu: i32,
+    pub measured: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct QualityParams {
+    #[serde(default)]
+    days: Option<String>,
+}
+
+/// Pourcentage à une décimale, null quand le dénominateur est nul (jamais de ratio inventé).
+fn ratio_pct(returns: i64, delivered: i64) -> Option<f64> {
+    if delivered > 0 {
+        Some((1000.0 * returns as f64 / delivered as f64).round() / 10.0)
+    } else {
+        None
+    }
+}
+
+pub fn assemble_quality(today: NaiveDate, start: NaiveDate, rows: &[QualityRow], measured_from: Option<NaiveDate>) -> Value {
+    use std::collections::BTreeMap;
+    let start = if start > today { today } else { start };
+    let by: BTreeMap<NaiveDate, &QualityRow> = rows.iter().map(|r| (r.day, r)).collect();
+    let mut tot = [0i64; 4]; // validés Matthieu, retours Matthieu, livrés tous auteurs, livrés Matthieu
+    let mut measured_days = 0i64;
+    let mut days: Vec<Value> = Vec::new();
+    let mut d = start;
+    while d <= today {
+        let row = by.get(&d).copied();
+        let measured = row.is_some_and(|r| r.measured);
+        let (validated, returns, delivered, delivered_m) = match row {
+            Some(r) => (r.validated_matthieu, r.returns_matthieu, r.delivered_all, r.delivered_matthieu),
+            None => (0, 0, 0, 0),
+        };
+        if measured {
+            measured_days += 1;
+            tot[0] += i64::from(validated);
+            tot[1] += i64::from(returns);
+            tot[2] += i64::from(delivered);
+            tot[3] += i64::from(delivered_m);
+        }
+        days.push(json!({
+            "day": d.to_string(),
+            "date": d.to_string(),
+            "label": format!("{} {:02}/{:02}", JOURS[d.weekday().num_days_from_monday() as usize], d.day(), d.month()),
+            "measured": measured,
+            "validated_matthieu": validated,
+            "returns_matthieu": returns,
+            "delivered_all": delivered,
+            "delivered_matthieu": delivered_m,
+            "ratio_pct": if measured { ratio_pct(i64::from(returns), i64::from(delivered)) } else { None },
+        }));
+        d = d.succ_opt().unwrap_or(d);
+        if d == start {
+            break; // succ_opt a échoué (date extrême) : pas de boucle infinie
+        }
+    }
+    json!({
+        "schema_version": 1,
+        "start": start.to_string(),
+        "end": today.to_string(),
+        "window_days": days.len(),
+        "measured_from": measured_from.map(|x| x.to_string()),
+        "matthieu_account_id": MATTHIEU_ACCOUNT_ID,
+        "days": days,
+        "totals": {
+            "validated_matthieu": tot[0], "returns_matthieu": tot[1],
+            "delivered_all": tot[2], "delivered_matthieu": tot[3],
+            "ratio_pct": ratio_pct(tot[1], tot[2]),
+            "measured_days": measured_days,
+        },
+    })
+}
+
+// Retours dédupliqués (règle build-semaine.py retours_de_fond, DELAI_DOUBLON = 10 min) : le CTE
+// `rr` calcule, sur TOUT l'historique des passages Retour recette par Matthieu (chaînage `prev`
+// compris avant la fenêtre, comme le `prev` Python mis à jour à chaque passage filtré), si le
+// passage est gardé : premier passage du ticket, ou écart >= 10 minutes depuis le précédent.
+const SQL_QUALITY_DAY: &str = "WITH rr AS (
+    SELECT ticket_key, (at AT TIME ZONE 'Europe/Paris')::date AS day,
+        CASE WHEN lag(at) OVER w IS NULL OR at - lag(at) OVER w >= interval '10 minutes' THEN 1 ELSE 0 END AS garde
+    FROM board.ticket_status_event
+    WHERE board.bucket(to_status) = 'Retour recette' AND author_account_id = $3
+    WINDOW w AS (PARTITION BY ticket_key ORDER BY at)
+)
+SELECT (e.at AT TIME ZONE 'Europe/Paris')::date AS day,
+    (count(*) FILTER (WHERE board.bucket(e.to_status) = 'Terminé' AND e.author_account_id = $3))::int AS validated_matthieu,
+    coalesce(max(r.retours), 0)::int AS returns_matthieu,
+    (count(*) FILTER (WHERE board.bucket(e.to_status) = 'Livré (Dev)'))::int AS delivered_all,
+    (count(*) FILTER (WHERE board.bucket(e.to_status) = 'Livré (Dev)' AND e.author_account_id = $3))::int AS delivered_matthieu,
+    bool_or(e.author_account_id IS NOT NULL) AS measured
+    FROM board.ticket_status_event e
+    LEFT JOIN (SELECT day, count(*)::int AS retours FROM rr WHERE garde = 1 GROUP BY day) r
+        ON r.day = (e.at AT TIME ZONE 'Europe/Paris')::date
+    WHERE (e.at AT TIME ZONE 'Europe/Paris')::date BETWEEN $1 AND $2 GROUP BY (e.at AT TIME ZONE 'Europe/Paris')::date ORDER BY day";
+const SQL_QUALITY_MEASURED_FROM: &str = "SELECT min((at AT TIME ZONE 'Europe/Paris')::date) FROM board.ticket_status_event WHERE author_account_id IS NOT NULL";
+
+async fn quality(State(s): State<BoardState>, headers: HeaderMap, Query(params): Query<QualityParams>) -> Result<Json<Value>, AppError> {
+    guard_jwt(&headers).await?;
+    let pool = pool_of(&s)?;
+    let today = Utc::now().with_timezone(&Paris).date_naive();
+    let days = clamp_days(params.days.as_deref());
+    let start = today - chrono::Duration::days(days - 1);
+    let (measured_from,): (Option<NaiveDate>,) = sqlx::query_as(SQL_QUALITY_MEASURED_FROM).fetch_one(pool).await?;
+    let rows: Vec<QualityRow> = sqlx::query_as(SQL_QUALITY_DAY).bind(start).bind(today).bind(MATTHIEU_ACCOUNT_ID).fetch_all(pool).await?;
+    Ok(Json(with_server_time(assemble_quality(today, start, &rows, measured_from))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,6 +1716,117 @@ mod tests {
         assert_eq!(v2["days"][0]["opencode_sessions"], 3);
         assert_eq!(v2["totals"]["written_tokens"], 0);
         assert_eq!(v2["totals"]["haiku_share"], Value::Null);
+    }
+
+    // ── qualité quotidienne (migration 0005) ──
+
+    fn qrow(day: &str, validated_matthieu: i32, returns_matthieu: i32, delivered_all: i32, delivered_matthieu: i32, measured: bool) -> QualityRow {
+        QualityRow { day: d(day), validated_matthieu, returns_matthieu, delivered_all, delivered_matthieu, measured }
+    }
+
+    #[test]
+    fn quality_events_sans_auteur_acceptes_avec_auteur_comptes_et_illisibles_refuses() {
+        // Rétrocompatibilité : transition sans author_account_id (collecteur antérieur à 0005) acceptée, auteur null.
+        let c = validate(&base(json!({
+            "ticket_events": [{ "ticket_key": "DAI-1350", "at": "2026-12-14T10:00:00Z", "from_status": "En cours", "to_status": "Livré (Dev)" }],
+        })))
+        .unwrap();
+        assert_eq!(c.rows["events"][0]["author_account_id"], Value::Null);
+        // Avec auteur : accepté tel quel, les deux formes Jira observées (hexadécimal nu, préfixe 712020: + UUID).
+        let c = validate(&base(json!({
+            "ticket_events": [
+                { "ticket_key": "DAI-1350", "at": "2026-12-14T10:00:00Z", "from_status": "Livré (Dev)", "to_status": "Retour recette", "author_account_id": MATTHIEU_ACCOUNT_ID },
+                { "ticket_key": "DAI-1351", "at": "2026-12-14T11:00:00Z", "from_status": "En cours", "to_status": "Livré (Dev)", "author_account_id": "712020:5bc3cd2a-59bd-4fda-80e2-977d408b9f58" },
+            ],
+        })))
+        .unwrap();
+        assert_eq!(c.total, 2);
+        assert_eq!(c.rows["events"][0]["author_account_id"], MATTHIEU_ACCOUNT_ID);
+        // Illisibles refusés : vide, espaces, ponctuation libre, trop long.
+        let one = |a: Value| {
+            validate(&base(json!({
+                "ticket_events": [{ "ticket_key": "DAI-1350", "at": "2026-12-14T10:00:00Z", "from_status": "En cours", "to_status": "Done", "author_account_id": a }],
+            })))
+            .is_err()
+        };
+        assert!(one(json!("")));
+        assert!(one(json!("a b")));
+        assert!(one(json!("a;b")));
+        assert!(one(Value::String("x".repeat(65))));
+        // L'insertion garde le DO NOTHING historique ; le remplissage d'auteur est un UPDATE séparé qui ignore les null.
+        assert!(SQL_EVENTS.contains("author_account_id") && SQL_EVENTS.contains("ON CONFLICT DO NOTHING"));
+        assert!(SQL_EVENTS_AUTHOR.contains("UPDATE board.ticket_status_event") && SQL_EVENTS_AUTHOR.contains("x.author_account_id IS NOT NULL"));
+    }
+
+    #[test]
+    fn quality_requetes_sql_filtrees_par_auteur_et_bucket() {
+        assert_eq!(MATTHIEU_ACCOUNT_ID, "622f32ff6a682400696f866a");
+        assert!(SQL_QUALITY_DAY.contains("board.ticket_status_event"));
+        assert!(SQL_QUALITY_DAY.contains("board.bucket(e.to_status) = 'Terminé'"));
+        assert!(SQL_QUALITY_DAY.contains("board.bucket(to_status) = 'Retour recette'"));
+        assert!(SQL_QUALITY_DAY.contains("board.bucket(e.to_status) = 'Livré (Dev)'"));
+        assert!(SQL_QUALITY_DAY.contains("author_account_id = $3"));
+        assert!(SQL_QUALITY_DAY.contains("bool_or(e.author_account_id IS NOT NULL)"));
+        // Dédup retours façon build-semaine.py : chaînage lag par ticket, écart >= 10 minutes gardé.
+        assert!(SQL_QUALITY_DAY.contains("lag(at) OVER w"));
+        assert!(SQL_QUALITY_DAY.contains("interval '10 minutes'"));
+        assert!(SQL_QUALITY_DAY.contains("garde = 1"));
+        assert!(SQL_QUALITY_MEASURED_FROM.contains("author_account_id IS NOT NULL"));
+        // La fenêtre qualité réutilise le clamping des fils fermés : défaut 14, borné 1..60.
+        assert_eq!(clamp_days(None), 14);
+        assert_eq!(clamp_days(Some("14")), 14);
+    }
+
+    #[test]
+    fn quality_assemble_jours_non_mesures_totaux_mesures_et_ratio() {
+        // Fenêtre 12→15/12. Le 12 n'a que des transitions sans auteur (mesuré=false) :
+        // ses livrés réels restent dans le payload mais hors totaux et sans ratio.
+        let rows = vec![
+            qrow("2026-12-12", 0, 0, 5, 0, false),
+            qrow("2026-12-14", 6, 13, 11, 1, true),
+            qrow("2026-12-15", 10, 11, 18, 0, true),
+        ];
+        let v = assemble_quality(d("2026-12-15"), d("2026-12-12"), &rows, Some(d("2026-12-08")));
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.len(), 4);
+        assert_eq!(days[0]["measured"], false);
+        assert_eq!(days[0]["delivered_all"], 5); // brut conservé, jamais présenté comme mesuré côté front
+        assert_eq!(days[0]["ratio_pct"], Value::Null);
+        // Dimanche sans aucune transition : non mesuré, pas un zéro déguisé.
+        assert_eq!(days[1]["measured"], false);
+        assert_eq!(days[1]["validated_matthieu"], 0);
+        assert_eq!(days[1]["ratio_pct"], Value::Null);
+        assert_eq!(days[2]["validated_matthieu"], 6);
+        assert_eq!(days[2]["returns_matthieu"], 13);
+        assert_eq!(days[2]["delivered_all"], 11);
+        assert_eq!(days[2]["delivered_matthieu"], 1);
+        assert_eq!(days[2]["ratio_pct"], 118.2); // 13 retours Matthieu / 11 livrés tous auteurs
+        assert_eq!(days[3]["ratio_pct"], 61.1); // 11 / 18
+        // Totaux sur les seuls jours mesurés (14 + 15) : les 5 livrés non mesurés du 12 en sont exclus.
+        assert_eq!(v["totals"], json!({
+            "validated_matthieu": 16, "returns_matthieu": 24, "delivered_all": 29,
+            "delivered_matthieu": 1, "ratio_pct": 82.8, "measured_days": 2,
+        }));
+        assert_eq!(v["measured_from"], "2026-12-08");
+        assert_eq!(v["matthieu_account_id"], MATTHIEU_ACCOUNT_ID);
+        assert_eq!(v["window_days"], 4);
+    }
+
+    #[test]
+    fn quality_sans_aucun_auteur_mesure_from_nul_et_ratio_null_si_aucun_livre() {
+        // Aucun auteur backfillé : measured_from null, tous les jours non mesurés, totaux à zéro mesuré.
+        let v = assemble_quality(d("2026-12-15"), d("2026-12-14"), &[], None);
+        assert_eq!(v["measured_from"], Value::Null);
+        assert_eq!(v["totals"]["measured_days"], 0);
+        assert_eq!(v["totals"]["ratio_pct"], Value::Null);
+        // Jour mesuré mais zéro livré : ratio null, jamais une division par zéro ni un pourcentage inventé.
+        let v = assemble_quality(d("2026-12-15"), d("2026-12-15"), &[qrow("2026-12-15", 2, 0, 0, 0, true)], Some(d("2026-12-15")));
+        let day = &v["days"][0];
+        assert_eq!(day["measured"], true);
+        assert_eq!(day["ratio_pct"], Value::Null);
+        assert_eq!(v["totals"]["ratio_pct"], Value::Null);
+        assert_eq!(ratio_pct(1, 3), Some(33.3));
+        assert_eq!(ratio_pct(0, 5), Some(0.0));
     }
 
     // ── page Semaine ──
