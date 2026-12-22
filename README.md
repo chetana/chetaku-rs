@@ -242,6 +242,14 @@ Invalidation : automatique après sync (`DELETE WHERE key LIKE 'strava_%'`) et a
 | `STRAVA_CLIENT_SECRET` | Secret de l'application Strava |
 | `STRAVA_REFRESH_TOKEN` | Token permanent (obtenu une seule fois via OAuth) |
 | `PORT` | Port d'écoute (défaut : 8080) |
+| `DUO_LOGTO_AUDIENCE` | Audience Logto dédiée à la routine duo (`/duo`) |
+| `DUO_CHETANA_SUB` | `sub` Logto de Chetana (un ou plusieurs, séparés par des virgules) |
+| `DUO_LYS_SUB` | `sub` Logto de Lys (un ou plusieurs, séparés par des virgules) |
+| `DUO_CHETANA_EMAIL` | Repli e-mail optionnel pour Chetana si le `sub` n'est pas reconnu |
+| `DUO_LYS_EMAIL` | Repli e-mail optionnel pour Lys si le `sub` n'est pas reconnu |
+
+Migration manuelle de la routine duo (pas de migration automatique en prod) :
+`psql "$DATABASE_URL" -f migrations/013_duo_routine.sql`
 
 ## Setup local
 
