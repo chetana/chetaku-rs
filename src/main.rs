@@ -147,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
         // /lys porte son propre CORS et son garde d'auth ; TraceLayer et rate_limit ci-dessous le couvrent aussi.
         .merge(routes::lys::router())
         .merge(routes::food_note::router())
+        .merge(routes::duo::router())
         .merge(routes::dossiers::router())
         .merge(routes::board::router())
         .layer(TraceLayer::new_for_http())

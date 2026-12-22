@@ -781,3 +781,91 @@ Sessions Claude Code **actives**, une ligne par machine, remplacée à chaque en
 Migration : `migrations/006_live_sessions.sql` (à jouer avec `psql`, comme la 005).
 
 Migration : `migrations/005_automation_runs.sql` (rejouable ; le serveur ne migre pas au démarrage sans `RUN_MIGRATIONS=1`).
+
+---
+
+## Routine duo (`/duo`)
+
+Suit la routine sportive à deux : **Chetana** fait des pompes (`pushups`, `reps`) et **Lys** tient une planche (`plank`, `seconds`). Les profils et validations sont stockés dans le schéma PostgreSQL `duo_routine` (migration `migrations/013_duo_routine.sql`). Site statique séparé, CORS limité à `https://duo.chetana.fr`, `http://localhost:5173` et `http://127.0.0.1:5173` (méthodes `GET/POST/PATCH/DELETE`, en-têtes `Authorization` et `Content-Type`).
+
+### Authentification
+
+Tous les endpoints exigent `Authorization: Bearer <JWT Logto>` :
+
+- JWKS `{LOGTO_ENDPOINT}/oidc/jwks`, issuer `{LOGTO_ENDPOINT}/oidc`, audience `DUO_LOGTO_AUDIENCE`.
+- Liste blanche par personne : `DUO_CHETANA_SUB` / `DUO_LYS_SUB` (un ou plusieurs `sub` séparés par des virgules), avec repli optionnel sur l'e-mail du jeton via `DUO_CHETANA_EMAIL` / `DUO_LYS_EMAIL` si le `sub` n'est pas reconnu. Le `sub` prime sur l'e-mail. Sans aucune variable configurée, tout est refusé (`403`).
+- Réponses : `401` sans jeton / jeton invalide / `LOGTO_ENDPOINT` ou `DUO_LOGTO_AUDIENCE` absent ; `403` jeton valide mais `sub` (et e-mail) hors liste blanche ou configuration ambiguë.
+- Le rate-limit global par IP de `main.rs` s'applique aussi à `/duo`.
+
+### GET /duo/state?month=YYYY-MM
+
+Retourne l'état complet. `month` est optionnel (défaut : mois courant à Paris) ; format strict `AAAA-MM`, sinon `400`.
+
+**Réponse 200 :**
+```json
+{
+  "me": "chetana",
+  "today": "2026-12-22",
+  "timezone": "Europe/Paris",
+  "profiles": {
+    "chetana": {"person":"chetana","name":"Chetana","exercise":"pushups","unit":"reps","target":20},
+    "lys": {"person":"lys","name":"Lys","exercise":"plank","unit":"seconds","target":20}
+  },
+  "today_completions": {
+    "chetana": {"value":20,"goal":20,"completed_at":"2026-12-22T08:05:00Z"},
+    "lys": null
+  },
+  "streaks": {"chetana":4,"lys":3,"duo":3,"best_duo":7,"best_chetana":5,"best_lys":4},
+  "month": "2026-12",
+  "days": [
+    {"day":"2026-12-01","chetana":true,"lys":true,"both":true},
+    {"day":"2026-12-02","chetana":true,"lys":false,"both":false}
+  ]
+}
+```
+
+- `days` : jours du mois demandé où au moins une personne a validé, triés croissant ; `both` vaut `true` si les deux ont validé.
+- `today` et `today_completions` regardent le jour civil à **Europe/Paris** (été/hiver gérés).
+- `streaks` : séries courantes arrêtées à aujourd'hui. Si aujourd'hui n'est pas encore validé, la série reste vivante jusqu'à la fin de journée et se compte depuis hier ; si hier manque et aujourd'hui est validé, la série vaut `1`. `duo` = jours où les deux ont validé. `best_*` = plus longue série de tous les temps.
+
+### POST /duo/validate
+
+Enregistre ou remplace la validation du jour (date de Paris) pour l'utilisateur courant.
+
+**Body :**
+```json
+{ "value": 25 }
+```
+`value` est optionnel : absent ou `null` → la valeur prend l'objectif (`target`) du profil courant. Contraintes : entier `1..999` (sinon `400`). Le `goal` enregistré est un instantané du `target` courant du profil. `completed_at` est remis à `now()` lors d'un remplacement.
+
+**Réponse 200 :** état complet (même format que `GET /duo/state`, mois courant à Paris).
+
+### DELETE /duo/validate
+
+Retire la validation du jour (date de Paris) de l'utilisateur courant. Idempotent.
+
+**Réponse 200 :** état complet.
+
+### PATCH /duo/settings
+
+Met à jour l'objectif du profil de l'utilisateur courant uniquement.
+
+**Body :**
+```json
+{ "target": 30 }
+```
+Bornes par personne : Chetana `5..500` (pompes), Lys `5..600` (secondes de planche), multiples de `5` (`step 5`) ; hors bornes ou pas multiple de 5 → `400`.
+
+**Réponse 200 :** état complet.
+
+### Migration
+
+À appliquer manuellement (jamais automatiquement en prod, le serveur ne migre pas sans `RUN_MIGRATIONS=1`) :
+
+```bash
+psql "$DATABASE_URL" -f migrations/013_duo_routine.sql
+# ou base locale « chet » :
+psql -d chet -f migrations/013_duo_routine.sql
+```
+
+Variables d'environnement à configurer au déploiement : `LOGTO_ENDPOINT` (déjà présent), `DUO_LOGTO_AUDIENCE`, `DUO_CHETANA_SUB`, `DUO_LYS_SUB` et, en repli optionnel, `DUO_CHETANA_EMAIL`, `DUO_LYS_EMAIL`.

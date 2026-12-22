@@ -260,6 +260,19 @@ fn allowed_food_note_from(subs: Option<&str>) -> Allowed {
     Allowed::new(subs.unwrap_or(""), "")
 }
 
+/// Authenticator de duo-routine : même Logto, audience propre (`DUO_LOGTO_AUDIENCE`).
+pub fn authenticator_duo() -> Option<Arc<Authenticator>> {
+    static A: OnceLock<Option<Arc<Authenticator>>> = OnceLock::new();
+    A.get_or_init(|| {
+        authenticator_from(
+            std::env::var("LOGTO_ENDPOINT").ok().as_deref(),
+            std::env::var("DUO_LOGTO_AUDIENCE").ok().as_deref(),
+        )
+        .map(Arc::new)
+    })
+    .clone()
+}
+
 #[cfg(test)]
 mod lys_tests {
     use super::*;
