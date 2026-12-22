@@ -223,6 +223,8 @@ struct RawTicket {
     history_since: Option<NaiveDate>,
     #[serde(default)]
     assignee: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
     observed_at: DateTime<Utc>,
     origin: String,
 }
@@ -469,6 +471,11 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
             let c = clip(a, 120);
             t.assignee = if c.trim().is_empty() { None } else { Some(c) };
         }
+        // Titre Jira du ticket : nettoyé comme epic.title ; vide après nettoyage = null propre.
+        if let Some(a) = t.title.as_deref() {
+            let c = clip(a, 120);
+            t.title = if c.trim().is_empty() { None } else { Some(c) };
+        }
     }
     for e in &mut p.ticket_events {
         if !ticket_key(&e.ticket_key) || e.from_status.is_empty() || e.to_status.is_empty() {
@@ -637,15 +644,16 @@ const SQL_EPIC_REFS: &str = "INSERT INTO board.epic (epic_key)
 
 // assignee écrasé tel quel, NULL inclus : le collecteur Jira l'émet toujours (lot B, null propre si non
 // assigné) ; avant ce lot, la colonne est neuve, donc aucun écrasement de donnée déjà connue.
-const SQL_TICKETS: &str = "INSERT INTO board.ticket (ticket_key, epic_key, status, created_on, status_changed_at, history_since, assignee, observed_at, origin)
-    SELECT ticket_key, epic_key, status, created_on, status_changed_at, history_since, assignee, observed_at, origin
-    FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, epic_key text, status text, created_on date, status_changed_at timestamptz, history_since date, assignee text, observed_at timestamptz, origin text)
+const SQL_TICKETS: &str = "INSERT INTO board.ticket (ticket_key, epic_key, status, created_on, status_changed_at, history_since, assignee, title, observed_at, origin)
+    SELECT ticket_key, epic_key, status, created_on, status_changed_at, history_since, assignee, title, observed_at, origin
+    FROM jsonb_to_recordset($1::jsonb) AS x(ticket_key text, epic_key text, status text, created_on date, status_changed_at timestamptz, history_since date, assignee text, title text, observed_at timestamptz, origin text)
     ON CONFLICT (ticket_key) DO UPDATE SET
         epic_key = COALESCE(EXCLUDED.epic_key, board.ticket.epic_key), status = EXCLUDED.status,
         created_on = COALESCE(EXCLUDED.created_on, board.ticket.created_on),
         status_changed_at = COALESCE(EXCLUDED.status_changed_at, board.ticket.status_changed_at),
         history_since = COALESCE(EXCLUDED.history_since, board.ticket.history_since),
         assignee = EXCLUDED.assignee,
+        title = COALESCE(EXCLUDED.title, board.ticket.title),
         observed_at = EXCLUDED.observed_at, origin = EXCLUDED.origin";
 
 const SQL_EVENTS: &str = "INSERT INTO board.ticket_status_event (ticket_key, at, from_status, to_status, author_account_id)
@@ -783,6 +791,7 @@ async fn guard_jwt(headers: &HeaderMap) -> Result<(), AppError> {
 const SQL_EPICS_JSON: &str = "SELECT jsonb_build_object(
     'schema_version', 1,
     'epics', coalesce((SELECT jsonb_agg(card ORDER BY pct DESC NULLS LAST, epic_key) FROM board.v_epic_card), '[]'::jsonb),
+    'ticket_titles', coalesce((SELECT jsonb_object_agg(ticket_key, title) FROM board.ticket WHERE title IS NOT NULL), '{}'::jsonb),
     'sources', coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY source) FROM board.v_source_freshness f), '[]'::jsonb),
     'alerts', coalesce((SELECT jsonb_agg(to_jsonb(a) ORDER BY kind, ref) FROM board.v_alerts a), '[]'::jsonb))";
 
@@ -882,7 +891,7 @@ fn natural(k: &Option<String>) -> (u8, String, u32) {
     }
 }
 
-pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], decisions: &[WeekDecision], titles: &Map<String, Value>) -> Value {
+pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], decisions: &[WeekDecision], titles: &Map<String, Value>, ticket_titles: &Map<String, Value>) -> Value {
     use std::collections::BTreeMap;
     let col = |d: NaiveDate| days.iter().position(|x| *x == d);
     let empty = || json!({ "transitions": [], "mrs": [], "decisions": [] });
@@ -951,7 +960,7 @@ pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], d
         rows.push(json!({
             "epic_key": e,
             "title": e.as_ref().and_then(|k| titles.get(k)).cloned().unwrap_or(Value::Null),
-            "lines": ls.iter().map(|((_, t), cells)| json!({ "ticket": t, "cells": cells })).collect::<Vec<_>>(),
+            "lines": ls.iter().map(|((_, t), cells)| json!({ "ticket": t, "title": t.as_ref().and_then(|k| ticket_titles.get(k)).cloned().unwrap_or(Value::Null), "cells": cells })).collect::<Vec<_>>(),
         }));
     }
     json!({
@@ -970,6 +979,7 @@ const SQL_WEEK_DECISIONS: &str = "SELECT DISTINCT ON (decided_on, sujet, epic_ke
     FROM board.decision WHERE decided_on >= $1::date ORDER BY decided_on, sujet, epic_key, line_hash";
 const SQL_WEEK_META: &str = "SELECT jsonb_build_object(
     'titles', coalesce((SELECT jsonb_object_agg(epic_key, title) FROM board.epic WHERE title IS NOT NULL), '{}'::jsonb),
+    'ticket_titles', coalesce((SELECT jsonb_object_agg(ticket_key, title) FROM board.ticket WHERE title IS NOT NULL), '{}'::jsonb),
     'sources', coalesce((SELECT jsonb_agg(to_jsonb(f) ORDER BY source) FROM board.v_source_freshness f), '[]'::jsonb),
     'alerts', coalesce((SELECT jsonb_agg(to_jsonb(a) ORDER BY kind, ref) FROM board.v_alerts a), '[]'::jsonb))";
 
@@ -993,7 +1003,8 @@ async fn week(State(s): State<BoardState>, headers: HeaderMap) -> Result<Json<Va
     let decisions: Vec<WeekDecision> = sqlx::query_as(SQL_WEEK_DECISIONS).bind(start).fetch_all(pool).await?;
     let (meta,): (Value,) = sqlx::query_as(SQL_WEEK_META).fetch_one(pool).await?;
     let titles = meta["titles"].as_object().cloned().unwrap_or_default();
-    let mut v = assemble_week(&days, &events, &mrs, &decisions, &titles);
+    let ticket_titles = meta["ticket_titles"].as_object().cloned().unwrap_or_default();
+    let mut v = assemble_week(&days, &events, &mrs, &decisions, &titles, &ticket_titles);
     v["schema_version"] = json!(1);
     v["sources"] = meta["sources"].clone();
     v["alerts"] = meta["alerts"].clone();
@@ -2381,6 +2392,44 @@ mod tests {
     }
 
     #[test]
+    fn ingest_titre_ticket_nettoye_ou_null_propre() {
+        let c = validate(&base(json!({
+            "tickets": [
+                { "ticket_key": "DAI-1350", "status": "En cours", "title": "Afficher\u{0007} le titre", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+                { "ticket_key": "DAI-1351", "status": "En cours", "title": "   ", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+                { "ticket_key": "DAI-1352", "status": "En cours", "title": null, "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+                { "ticket_key": "DAI-1353", "status": "En cours", "title": "x".repeat(300), "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+                { "ticket_key": "DAI-1354", "status": "En cours", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" },
+            ],
+        })))
+        .unwrap();
+        let t = &c.rows["tickets"];
+        assert!(!t[0]["title"].as_str().unwrap().contains('\u{0007}'), "caractère de contrôle retiré");
+        assert!(t[0]["title"].as_str().unwrap().starts_with("Afficher"));
+        assert_eq!(t[1]["title"], Value::Null);
+        assert_eq!(t[2]["title"], Value::Null);
+        assert_eq!(t[3]["title"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(t[4]["title"], Value::Null);
+    }
+
+    #[test]
+    fn semaine_expose_le_titre_du_ticket_ou_null() {
+        let days = week_days(d("2026-12-14"));
+        let ev = vec![
+            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Livré (Dev)".into() },
+            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Livré (Dev)".into() },
+        ];
+        let mut tt = Map::new();
+        tt.insert("DAI-1350".into(), json!("Afficher le titre"));
+        let v = assemble_week(&days, &ev, &[], &[], &Map::new(), &tt);
+        let lines = &v["rows"][0]["lines"];
+        assert_eq!(lines[0]["ticket"], "DAI-1350");
+        assert_eq!(lines[0]["title"], "Afficher le titre");
+        assert_eq!(lines[1]["ticket"], "DAI-1351");
+        assert_eq!(lines[1]["title"], Value::Null);
+    }
+
+    #[test]
     fn ingest_scope_personnel_accepte_et_ventile_par_auteur() {
         let c = validate(&base(json!({
             "tickets": [{ "ticket_key": "DAI-1350", "status": "En cours", "assignee": "Chetana YIN", "observed_at": "2026-12-14T10:00:00Z", "origin": "jira_cache" }],
@@ -2987,7 +3036,7 @@ mod tests {
             // statut non affiché (À faire) : ignoré
             WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-09T09:00:00Z"), from_status: "Backlog".into(), to_status: "To Do".into() },
         ];
-        let v = assemble_week(&days, &ev, &[], &[], &Map::new());
+        let v = assemble_week(&days, &ev, &[], &[], &Map::new(), &Map::new());
         let line = &v["rows"][0]["lines"][0];
         assert_eq!(v["rows"].as_array().unwrap().len(), 1);
         assert_eq!(v["rows"][0]["epic_key"], "DAI-1346");
@@ -3001,7 +3050,7 @@ mod tests {
     fn aller_retour_marque_sur_la_transition() {
         let days = week_days(d("2026-12-14"));
         let ev = vec![WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "Retour recette".into(), to_status: "In Progress".into() }];
-        let v = assemble_week(&days, &ev, &[], &[], &Map::new());
+        let v = assemble_week(&days, &ev, &[], &[], &Map::new(), &Map::new());
         assert_eq!(v["rows"][0]["epic_key"], Value::Null);
         assert_eq!(v["rows"][0]["lines"][0]["cells"][3]["transitions"][0]["back"], true);
     }
@@ -3020,7 +3069,7 @@ mod tests {
             mr(4, 1883, "2026-12-14T08:00:00Z", "merged", Some(2), Some("2026-12-14T07:50:00Z")),
             mr(5, 1900, "2026-12-14T08:00:00Z", "merged", Some(1), Some("2026-11-02T07:50:00Z")), // fusionnée hors fenêtre
         ];
-        let v = assemble_week(&days, &[], &mrs, &[], &Map::new());
+        let v = assemble_week(&days, &[], &mrs, &[], &Map::new(), &Map::new());
         let cells = &v["rows"][0]["lines"][0]["cells"];
         assert_eq!(cells[2]["mrs"][0], json!({ "iid": 1883, "label": "relancée", "version": 2 }));
         assert_eq!(cells[3]["mrs"].as_array().unwrap().len(), 0);
@@ -3036,7 +3085,7 @@ mod tests {
             WeekDecision { decided_on: d("2026-12-11"), item_no: Some(7), sujet: Some("Garder le rate-limit".into()), statut: Some("tranchée".into()), epic_key: Some("DAI-1346".into()) },
             WeekDecision { decided_on: d("2026-11-01"), item_no: None, sujet: Some("hors fenêtre".into()), statut: None, epic_key: None },
         ];
-        let v = assemble_week(&days, &[], &[], &dec, &Map::new());
+        let v = assemble_week(&days, &[], &[], &dec, &Map::new(), &Map::new());
         let line = &v["rows"][0]["lines"][0];
         assert_eq!(line["ticket"], Value::Null);
         assert_eq!(line["cells"][3]["decisions"].as_array().unwrap().len(), 1);
@@ -3053,7 +3102,7 @@ mod tests {
         ];
         let mut titles = Map::new();
         titles.insert("DAI-1346".into(), json!("Fichiers"));
-        let v = assemble_week(&days, &ev, &[], &[], &titles);
+        let v = assemble_week(&days, &ev, &[], &[], &titles, &Map::new());
         let keys: Vec<Value> = v["rows"].as_array().unwrap().iter().map(|r| r["epic_key"].clone()).collect();
         assert_eq!(keys, vec![json!("DAI-1346"), json!("DAI-1460"), Value::Null]);
         assert_eq!(v["rows"][0]["title"], "Fichiers");
@@ -3062,7 +3111,7 @@ mod tests {
     #[test]
     fn jours_serialises_en_iso_et_etiquette_francaise() {
         let days = week_days(d("2026-12-14"));
-        let v = assemble_week(&days, &[], &[], &[], &Map::new());
+        let v = assemble_week(&days, &[], &[], &[], &Map::new(), &Map::new());
         assert_eq!(v["days"][0], json!({ "date": "2026-12-08", "label": "mar. 08/12" }));
         assert_eq!(v["days"].as_array().unwrap().len(), 5);
         assert_eq!(v["rows"].as_array().unwrap().len(), 0);
