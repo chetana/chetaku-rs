@@ -37,7 +37,9 @@ const MAX_CONSO_CALLS: i64 = 10_000_000;
 const MAX_CONSO_SESSIONS: i64 = 1_000_000;
 /// Familles admises dans `conso_days` : répartition par modèle, `total` (ligne de totaux du collecteur, sessions
 /// distinctes tous modèles) et `opencode` (réservé : sessions workers OpenCode si mesurées un jour proprement).
-const CONSO_FAMILIES: [&str; 5] = ["sonnet", "haiku", "autre", "opencode", "total"];
+/// `sonnet-5-5` / `sonnet-5-6` (migration 0010) : détail par version, déjà compris dans `sonnet` — jamais additionnés
+/// aux totaux. Facultatifs : un envoi sans ce détail reste accepté.
+const CONSO_FAMILIES: [&str; 7] = ["sonnet", "haiku", "autre", "opencode", "total", "sonnet-5-5", "sonnet-5-6"];
 /// Projets OpenCode (migration 0007) : fermés — chef (djust), moogle (perso), autre. Jamais devinés ni mélangés.
 const OPENCODE_PROJECTS: [&str; 3] = ["chef", "moogle", "autre"];
 /// Corrections IA (migration 0006) : fonctionnalités admises dans `correction_days` — les quatre
@@ -564,7 +566,7 @@ pub fn validate(body: &[u8]) -> Result<Clean, String> {
         let mut seen = std::collections::HashSet::new();
         for c in &p.conso_days {
             if !CONSO_FAMILIES.contains(&c.family.as_str()) {
-                return err("conso invalide (famille sonnet, haiku, autre, opencode ou total)");
+                return err("conso invalide (famille sonnet, sonnet-5-5, sonnet-5-6, haiku, autre, opencode ou total)");
             }
             if !(0..=MAX_CONSO_TOKENS).contains(&c.written_tokens) || !(0..=MAX_CONSO_TOKENS).contains(&c.output_tokens) {
                 return err("conso invalide (tokens hors bornes)");
@@ -1318,6 +1320,15 @@ pub fn assemble_conso(today: NaiveDate, start: NaiveDate, rows: &[ConsoRow]) -> 
             wk[0] += written; wk[1] += output; wk[2] += calls; wk[3] += sessions;
             wk_fam[0] += sw; wk_fam[1] += hw; wk_fam[2] += aw;
         }
+        // Détail Sonnet par version : null tant qu'aucune ligne de détail n'existe ce jour-là (historique), jamais un
+        // zéro inventé ; dès qu'une version est détaillée, l'autre absente vaut 0.
+        let (s55, s56) = (fam(d, "sonnet-5-5"), fam(d, "sonnet-5-6"));
+        let detail = |r: Option<&ConsoRow>| {
+            if s55.is_none() && s56.is_none() {
+                return Value::Null;
+            }
+            r.map(|r| conso_family_json(r.written_tokens, r.output_tokens, r.calls, r.sessions)).unwrap_or_else(|| conso_family_json(0, 0, 0, 0))
+        };
         days.push(json!({
             "day": d.to_string(),
             "date": d.to_string(),
@@ -1331,6 +1342,8 @@ pub fn assemble_conso(today: NaiveDate, start: NaiveDate, rows: &[ConsoRow]) -> 
                 "sonnet": conso_family_json(sw, so, sc, ss),
                 "haiku": conso_family_json(hw, ho, hc, hs),
                 "autre": conso_family_json(aw, ao, ac, as_),
+                "sonnet_5_5": detail(s55),
+                "sonnet_5_6": detail(s56),
             },
             "opencode_sessions": fam(d, "opencode").map(|r| r.sessions),
             "haiku_share": haiku_share,
@@ -2518,6 +2531,41 @@ mod tests {
         .unwrap();
         assert_eq!(c.total, 3);
         assert_eq!(c.rows["conso_days"][0]["family"], "sonnet");
+    }
+
+    #[test]
+    fn conso_accepte_le_detail_sonnet_par_version() {
+        for f in ["sonnet-5-5", "sonnet-5-6"] {
+            let v = json!({ "day": "2026-12-15", "family": f, "written_tokens": 1, "output_tokens": 1, "calls": 1, "sessions": 1 });
+            assert!(validate(&base(json!({ "conso_days": [v] }))).is_ok(), "{f}");
+        }
+    }
+
+    #[test]
+    fn conso_detail_sonnet_expose_sans_gonfler_les_totaux() {
+        let rows = [
+            crow("2026-12-14", "sonnet", 40, 4, 1, 1),
+            crow("2026-12-15", "sonnet", 100, 10, 3, 2),
+            crow("2026-12-15", "sonnet-5-6", 70, 7, 2, 1),
+        ];
+        let v = assemble_conso(d("2026-12-15"), d("2026-12-14"), &rows);
+        // Historique sans détail : null, pas zéro.
+        assert!(v["days"][0]["families"]["sonnet_5_5"].is_null());
+        assert!(v["days"][0]["families"]["sonnet_5_6"].is_null());
+        assert_eq!(v["days"][1]["families"]["sonnet_5_6"]["written_tokens"], 70);
+        assert_eq!(v["days"][1]["families"]["sonnet_5_5"]["written_tokens"], 0);
+        // Le détail est compris dans `sonnet` : ni le jour (sans ligne total) ni la fenêtre ne l'additionnent.
+        assert_eq!(v["days"][1]["written_tokens"], 100);
+        assert_eq!(v["totals"]["written_tokens"], 140);
+        assert_eq!(v["totals"]["sonnet_written"], 140);
+    }
+
+    #[test]
+    fn migration_0010_admet_les_familles_de_l_api() {
+        let sql = include_str!("../../board-db/0010_conso_sonnet.sql");
+        for f in CONSO_FAMILIES {
+            assert!(sql.contains(&format!("'{f}'")), "{f}");
+        }
     }
 
     #[test]
