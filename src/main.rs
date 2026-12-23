@@ -130,6 +130,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/runs/summary",              get(routes::runs::summary))
         .route("/runs/{id}",                 get(routes::runs::get_one))
         .route("/runs/{id}/report",          get(routes::runs::report))
+        // job-dashboard, page « Aujourd'hui » : bilan en objet S3 (POST jeton machine, GET JWT)
+        .route("/aujourdhui",                routes::aujourdhui::route())
         // Contact
         .route("/comments/{post_id}",        get(routes::contact::list_comments))
         .route("/comments",                  post(routes::contact::create_comment))
