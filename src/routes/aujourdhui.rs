@@ -105,7 +105,8 @@ macro_rules! line {
         }
     };
 }
-line!(Chantier { id ; etat: String, avance: String, preuve: String, raison: String, dernier_mouvement: Stamp, prochaine_action: String });
+line!(Chantier { id ; titre: String, attend: String, mouvements: Vec<Mouvement>, etat: String, avance: String, preuve: String, raison: String, dernier_mouvement: Stamp, prochaine_action: String });
+line!(Mouvement { r#type, r#ref, apres ; titre: String, lien: String, avant: String, attend: String });
 line!(Bot { nom ; fait: Vec<String>, en_attente: Vec<String> });
 line!(Decision { sujet ; r#ref: String, depuis: Stamp });
 line!(Mr { r#ref ; etat: String, attend: String, depuis: Stamp });
@@ -169,6 +170,37 @@ mod tests {
         assert_eq!(out["blocs"]["chantiers"]["lignes"][0]["preuve"], "!900 mergée");
         assert_eq!(out["blocs"]["decisions"]["lignes"][0]["ref"], "item 1");
         assert_eq!(out["genere_le"], "2030-01-15T12:05:00+01:00");
+    }
+
+    #[test]
+    fn garde_le_detail_des_mouvements_et_accepte_les_champs_nuls() {
+        let mut v = bilan();
+        let c = &mut v["blocs"]["chantiers"]["lignes"][0];
+        c["titre"] = json!("Épic de démonstration");
+        c["attend"] = Value::Null;
+        c["mouvements"] = json!([{ "type": "mr", "ref": "!900", "titre": "Démo", "lien": "https://example.test/900", "avant": null, "apres": "mergée", "attend": null }]);
+        let out: Value = serde_json::from_slice(&check(&v).unwrap()).unwrap();
+        let c = &out["blocs"]["chantiers"]["lignes"][0];
+        assert_eq!(c["titre"], "Épic de démonstration");
+        assert_eq!(c["mouvements"][0]["type"], "mr");
+        assert_eq!(c["mouvements"][0]["ref"], "!900");
+        assert_eq!(c["mouvements"][0]["apres"], "mergée");
+    }
+
+    #[test]
+    fn refuse_un_mouvement_mal_forme() {
+        let ok = json!({ "type": "mr", "ref": "!900", "apres": "mergée" });
+        let cases = [
+            ("champ inconnu", json!([{ "type": "mr", "ref": "!900", "apres": "x", "client": "y" }])),
+            ("apres absent", json!([{ "type": "mr", "ref": "!900" }])),
+            ("texte trop long", json!([{ "type": "mr", "ref": "!900", "apres": "a".repeat(MAX_TEXT + 1) }])),
+            ("trop de mouvements", json!(vec![ok.clone(); MAX_LINES + 1])),
+        ];
+        for (name, mouvements) in cases {
+            let mut v = bilan();
+            v["blocs"]["chantiers"]["lignes"][0]["mouvements"] = mouvements;
+            assert!(check(&v).is_err(), "accepté à tort : {name}");
+        }
     }
 
     #[test]
