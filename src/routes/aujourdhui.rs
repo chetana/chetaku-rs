@@ -10,7 +10,7 @@ use axum::{
     routing::{get, MethodRouter},
     Json,
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -57,7 +57,96 @@ struct Bilan {
     #[serde(default)]
     snapshot_reference: Option<Stamp>,
     blocs: Blocs,
+    /// Facultatif : les envois antérieurs ne l'ont pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chronologie: Option<Chronologie>,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Chronologie {
+    jour: Day,
+    lignes: Vec<Evenement>,
+    #[serde(default)]
+    decisions: Vec<DecisionDuJour>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exclusions: Option<Exclusions>,
+    #[serde(default)]
+    limites: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Exclusions {
+    #[serde(default)]
+    bots: u32,
+    #[serde(default)]
+    sonar: u32,
+    #[serde(default)]
+    suppressions: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum TypeEvenement {
+    Merge,
+    Mr,
+    Review,
+    Push,
+    Jira,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Evenement {
+    heure: Hour,
+    r#type: TypeEvenement,
+    libelle: String,
+    titre: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acteur: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    r#ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lien: Option<HttpsUrl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionDuJour {
+    sujet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reponse: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item: Option<u64>,
+}
+
+/// Texte d'une forme imposée, réécrit tel que reçu.
+macro_rules! checked_text {
+    ($name:ident, $why:literal, $ok:expr) => {
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct $name(String);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = String::deserialize(d)?;
+                let ok: fn(&str) -> bool = $ok;
+                if !ok(&s) {
+                    return Err(serde::de::Error::custom($why));
+                }
+                Ok($name(s))
+            }
+        }
+    };
+}
+checked_text!(Day, "jour attendu au format AAAA-MM-JJ", |s| s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+checked_text!(Hour, "heure attendue au format HH:MM", |s| s.len() == 5 && NaiveTime::parse_from_str(s, "%H:%M").is_ok());
+checked_text!(HttpsUrl, "lien https attendu", |s| s.starts_with("https://"));
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -234,6 +323,57 @@ mod tests {
         }
         let app: Router = Router::new().route("/aujourdhui", route());
         app.oneshot(r.body(Body::from(body)).unwrap()).await.unwrap().status()
+    }
+
+    fn avec_chronologie() -> Value {
+        let mut v = bilan();
+        v["chronologie"] = json!({
+            "jour": "2030-01-15",
+            "lignes": [
+                { "heure": "09:05", "type": "merge", "libelle": "MR mergée", "acteur": "personne_demo", "titre": "Démo", "ref": "!900", "lien": "https://example.test/900", "epic": "Épic démo", "source": "GitLab" },
+                { "heure": "10:00", "type": "jira", "libelle": "A → B", "titre": "DEMO-1", "lien": null }
+            ],
+            "decisions": [{ "sujet": "Question ?", "reponse": "Oui", "item": 12 }],
+            "exclusions": { "bots": 3, "sonar": 2, "suppressions": 1 },
+            "limites": ["Historique Jira tronqué"]
+        });
+        v
+    }
+
+    #[test]
+    fn accepte_la_chronologie_et_reste_compatible_sans() {
+        let out: Value = serde_json::from_slice(&check(&avec_chronologie()).unwrap()).unwrap();
+        let c = &out["chronologie"];
+        assert_eq!(c["lignes"][0]["type"], "merge");
+        assert_eq!(c["lignes"][0]["ref"], "!900");
+        assert_eq!(c["decisions"][0]["item"], 12);
+        assert_eq!(c["exclusions"]["sonar"], 2);
+        assert_eq!(c["limites"][0], "Historique Jira tronqué");
+        let sans: Value = serde_json::from_slice(&check(&bilan()).unwrap()).unwrap();
+        assert!(sans.get("chronologie").is_none());
+    }
+
+    #[test]
+    fn refuse_une_chronologie_mal_formee() {
+        type Edit = fn(&mut Value);
+        let edits: [(&str, Edit); 11] = [
+            ("champ inconnu", |c| c["client"] = json!("x")),
+            ("champ de ligne inconnu", |c| c["lignes"][0]["detail"] = json!("x")),
+            ("champ de décision inconnu", |c| c["decisions"][0]["source"] = json!("x")),
+            ("exclusion inconnue", |c| c["exclusions"]["bot"] = json!(1)),
+            ("sans heure", |c| { c["lignes"][0].as_object_mut().unwrap().remove("heure"); }),
+            ("heure", |c| c["lignes"][0]["heure"] = json!("9h05")),
+            ("jour", |c| c["jour"] = json!("15/01/2030")),
+            ("type", |c| c["lignes"][0]["type"] = json!("autre")),
+            ("lien non https", |c| c["lignes"][0]["lien"] = json!("http://example.test")),
+            ("texte trop long", |c| c["limites"] = json!(["a".repeat(MAX_TEXT + 1)])),
+            ("trop de lignes", |c| c["lignes"] = json!(vec![c["lignes"][0].clone(); MAX_LINES + 1])),
+        ];
+        for (name, edit) in edits {
+            let mut v = avec_chronologie();
+            edit(&mut v["chronologie"]);
+            assert!(check(&v).is_err(), "accepté à tort : {name}");
+        }
     }
 
     #[tokio::test]
