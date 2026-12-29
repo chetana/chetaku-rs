@@ -163,12 +163,14 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
 }
 
 async fn write(headers: HeaderMap, body: Bytes) -> Result<Json<Value>, AppError> {
+    // Valide TOUJOURS avant l'idempotence : un corps signé mais mal formé ne doit jamais
+    // bénéficier du 200 « duplicate » d'un update_id déjà connu.
+    let out = validate(&body).map_err(AppError::Validation)?;
     let duplicate = verify(&headers, &body)?;
     if duplicate {
         tracing::info!("cloud/plan-update idempotent");
         return Ok(Json(json!({ "ok": true, "duplicate": true })));
     }
-    let out = validate(&body).map_err(AppError::Validation)?;
     let mut stored = json!({ "recu_le": Utc::now().to_rfc3339() });
     let parsed: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
     if let (Some(obj), Some(upd)) = (stored.as_object_mut(), parsed.as_object()) {
@@ -260,6 +262,26 @@ mod tests {
         v["preuve"] = json!("contact@exemple.fr");
         assert!(validate(v.to_string().as_bytes()).is_err());
         assert!(validate(vec![b' '; MAX_BODY + 1].as_slice()).is_err());
+    }
+
+    #[tokio::test]
+    async fn champ_inconnu_refuse_meme_avec_update_id_deja_vu() {
+        std::env::set_var("CLOUD_PLAN_HMAC_SECRET", "0123456789abcdef0123456789abcdef");
+        let app: Router = Router::new().route(PATH, route());
+        let mut v = payload();
+        v["inconnu"] = json!("x");
+        let body = v.to_string();
+        let ts = Utc::now().timestamp();
+        let nonce = "nonce-regression-000001";
+        let r = Request::builder()
+            .method("POST")
+            .uri(PATH)
+            .header("x-cloud-timestamp", ts.to_string())
+            .header("x-cloud-nonce", nonce)
+            .header("x-cloud-signature", sign(body.as_bytes(), ts, nonce, "0123456789abcdef0123456789abcdef"))
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(app.oneshot(r).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
