@@ -24,3 +24,4 @@ pub mod lys_docs;
 pub mod lys_history;
 pub mod board;
 pub mod aujourdhui;
+pub mod cloud_plan_update;
