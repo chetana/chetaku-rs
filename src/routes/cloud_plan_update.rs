@@ -244,8 +244,12 @@ mod tests {
     use tower::ServiceExt;
 
     fn payload() -> Value {
+        payload_id("update-20261229-test")
+    }
+
+    fn payload_id(id: &str) -> Value {
         json!({
-            "update_id": "update-20261229-test",
+            "update_id": id,
             "plan_id": "mega-plan-claude-cloud",
             "phase": "S1",
             "etat": "en cours",
@@ -307,7 +311,7 @@ mod tests {
         let sec = "0123456789abcdef0123456789abcdef";
         std::env::set_var("CLOUD_PLAN_HMAC_SECRET", sec);
         let app: Router = Router::new().route(PATH, route());
-        let body = payload().to_string();
+        let body = payload_id("update-20261229-bearer").to_string();
         let mut h = HeaderMap::new();
         h.insert("authorization", format!("Bearer {sec}").parse().unwrap());
         assert!(matches!(verify(&h, body.as_bytes()), Ok(false)));
