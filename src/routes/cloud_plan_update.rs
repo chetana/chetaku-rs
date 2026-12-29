@@ -58,6 +58,19 @@ fn secret() -> Option<String> {
         .filter(|s| s.len() >= 32)
 }
 
+/// Voie « Secrets réseau » Claude Cloud : le proxy injecte `Authorization: Bearer <secret>`
+/// sur les requêtes vers `chetaku.chetana.fr` sans jamais l'exposer à la VM.
+/// Comparaison en temps constant ; même secret dédié que la voie HMAC.
+fn bearer_ok(headers: &HeaderMap, sec: &str) -> bool {
+    let Some(val) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(given) = val.strip_prefix("Bearer ") else { return false };
+    let a = sec.as_bytes();
+    let b = given.trim().as_bytes();
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn clean(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
     !["token", "secret", "password", "sk-ant", "glpat-", "@", "http://", "https://", "client"]
@@ -118,26 +131,29 @@ pub fn validate(body: &[u8]) -> Result<Vec<u8>, String> {
 pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
     let sec = secret().ok_or(AppError::Unauthorized)?;
     let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").trim();
-    let ts = get("x-cloud-timestamp");
-    let nonce = get("x-cloud-nonce");
-    let sig = get("x-cloud-signature");
-    let ts: i64 = ts.parse().map_err(|_| AppError::Unauthorized)?;
-    if (Utc::now().timestamp() - ts).abs() > WINDOW_SECS {
-        return Err(AppError::Unauthorized);
+    let via_bearer = bearer_ok(headers, &sec);
+    if !via_bearer {
+        let ts = get("x-cloud-timestamp");
+        let nonce = get("x-cloud-nonce");
+        let sig = get("x-cloud-signature");
+        let ts: i64 = ts.parse().map_err(|_| AppError::Unauthorized)?;
+        if (Utc::now().timestamp() - ts).abs() > WINDOW_SECS {
+            return Err(AppError::Unauthorized);
+        }
+        if !(16..=64).contains(&nonce.len())
+            || !nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || sig.len() != 64
+            || !sig.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(AppError::Unauthorized);
+        }
+        let digest = hex::encode(Sha256::digest(body));
+        let canonical = format!("POST\n{PATH}\n{ts}\n{nonce}\n{digest}");
+        let mut mac = HmacSha256::new_from_slice(sec.as_bytes()).map_err(|_| AppError::Unauthorized)?;
+        mac.update(canonical.as_bytes());
+        let given = hex::decode(sig).map_err(|_| AppError::Unauthorized)?;
+        mac.verify_slice(&given).map_err(|_| AppError::Unauthorized)?;
     }
-    if !(16..=64).contains(&nonce.len())
-        || !nonce.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        || sig.len() != 64
-        || !sig.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(AppError::Unauthorized);
-    }
-    let digest = hex::encode(Sha256::digest(body));
-    let canonical = format!("POST\n{PATH}\n{ts}\n{nonce}\n{digest}");
-    let mut mac = HmacSha256::new_from_slice(sec.as_bytes()).map_err(|_| AppError::Unauthorized)?;
-    mac.update(canonical.as_bytes());
-    let given = hex::decode(sig).map_err(|_| AppError::Unauthorized)?;
-    mac.verify_slice(&given).map_err(|_| AppError::Unauthorized)?;
 
     let update_id = {
         let v: Value = serde_json::from_slice(body).map_err(|_| AppError::Validation("JSON invalide".into()))?;
@@ -148,15 +164,17 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
     };
     let now = Instant::now();
     let mut st = state().lock().unwrap();
-    st.nonces.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
-    if st.nonces.contains_key(nonce) {
-        return Err(AppError::Unauthorized);
-    }
-    st.nonces.insert(nonce.to_string(), now);
-    if st.nonces.len() > MAX_NONCES {
-        let oldest = st.nonces.keys().next().cloned();
-        if let Some(k) = oldest {
-            st.nonces.remove(&k);
+    if !via_bearer {
+        st.nonces.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
+        if st.nonces.contains_key(get("x-cloud-nonce")) {
+            return Err(AppError::Unauthorized);
+        }
+        st.nonces.insert(get("x-cloud-nonce").to_string(), now);
+        if st.nonces.len() > MAX_NONCES {
+            let oldest = st.nonces.keys().next().cloned();
+            if let Some(k) = oldest {
+                st.nonces.remove(&k);
+            }
         }
     }
     Ok(!st.seen_ids.insert(update_id.clone()))
@@ -280,6 +298,29 @@ mod tests {
             .header("x-cloud-nonce", nonce)
             .header("x-cloud-signature", sign(body.as_bytes(), ts, nonce, "0123456789abcdef0123456789abcdef"))
             .body(Body::from(body))
+            .unwrap();
+        assert_eq!(app.oneshot(r).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn secret_reseau_bearer_accepte_sans_hmac_et_refuse_faux() {
+        let sec = "0123456789abcdef0123456789abcdef";
+        std::env::set_var("CLOUD_PLAN_HMAC_SECRET", sec);
+        let app: Router = Router::new().route(PATH, route());
+        let body = payload().to_string();
+        let mut h = HeaderMap::new();
+        h.insert("authorization", format!("Bearer {sec}").parse().unwrap());
+        assert!(matches!(verify(&h, body.as_bytes()), Ok(false)));
+        h.insert("authorization", format!("Bearer {}", "0".repeat(32)).parse().unwrap());
+        assert!(matches!(verify(&h, body.as_bytes()), Err(AppError::Unauthorized)));
+        // champ inconnu toujours refusé avant l'idempotence, même avec Bearer valide
+        let mut v = payload();
+        v["inconnu"] = json!("x");
+        let r = Request::builder()
+            .method("POST")
+            .uri(PATH)
+            .header("authorization", format!("Bearer {sec}"))
+            .body(Body::from(v.to_string()))
             .unwrap();
         assert_eq!(app.oneshot(r).await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
