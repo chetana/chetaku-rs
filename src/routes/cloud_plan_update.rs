@@ -29,6 +29,10 @@ use crate::{error::AppError, routes::runs, s3cache};
 pub const MAX_BODY: usize = 16 * 1024;
 const KEY: &str = "cloud/plan-update.json";
 const PATH: &str = "/cloud/plan-update";
+/// File de travail horaire (FEEDBACK | REVIEW), clé S3 distincte pour ne jamais écraser le jalon du mégaplan.
+/// Sous `/cloud/plan-update/...` : le Secret réseau Claude Cloud host/préfixe-scopé l'injecte aussi.
+const WORK_KEY: &str = "cloud/plan-update-work-queue.json";
+const WORK_PATH: &str = "/cloud/plan-update/work-queue";
 const WINDOW_SECS: i64 = 300;
 const MAX_NONCES: usize = 4096;
 const ROUTE_RPM: usize = 10;
@@ -42,6 +46,17 @@ struct State {
 }
 
 fn state() -> &'static Mutex<State> {
+    static S: OnceLock<Mutex<State>> = OnceLock::new();
+    S.get_or_init(|| {
+        Mutex::new(State {
+            nonces: HashMap::new(),
+            seen_ids: HashSet::new(),
+            hits: Vec::new(),
+        })
+    })
+}
+
+fn work_state() -> &'static Mutex<State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
     S.get_or_init(|| {
         Mutex::new(State {
@@ -126,9 +141,9 @@ pub fn validate(body: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&u).map_err(|e| e.to_string())
 }
 
-/// Vérifie signature HMAC, fenêtre temporelle et anti-rejeu du nonce.
+/// Vérifie signature HMAC, fenêtre temporelle et anti-rejeu du nonce pour un chemin et un état donnés.
 /// Renvoie `true` si `update_id` était déjà connu (idempotence).
-pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
+fn verify_for(headers: &HeaderMap, body: &[u8], path: &str, st: &Mutex<State>) -> Result<bool, AppError> {
     let sec = secret().ok_or(AppError::Unauthorized)?;
     let get = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").trim();
     let via_bearer = bearer_ok(headers, &sec);
@@ -148,7 +163,7 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
             return Err(AppError::Unauthorized);
         }
         let digest = hex::encode(Sha256::digest(body));
-        let canonical = format!("POST\n{PATH}\n{ts}\n{nonce}\n{digest}");
+        let canonical = format!("POST\n{path}\n{ts}\n{nonce}\n{digest}");
         let mut mac = HmacSha256::new_from_slice(sec.as_bytes()).map_err(|_| AppError::Unauthorized)?;
         mac.update(canonical.as_bytes());
         let given = hex::decode(sig).map_err(|_| AppError::Unauthorized)?;
@@ -163,30 +178,34 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
             .to_string()
     };
     let now = Instant::now();
-    let mut st = state().lock().unwrap();
+    let mut guard = st.lock().unwrap();
     if !via_bearer {
-        st.nonces.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
-        if st.nonces.contains_key(get("x-cloud-nonce")) {
+        guard.nonces.retain(|_, t| now.duration_since(*t) < Duration::from_secs(600));
+        if guard.nonces.contains_key(get("x-cloud-nonce")) {
             return Err(AppError::Unauthorized);
         }
-        st.nonces.insert(get("x-cloud-nonce").to_string(), now);
-        if st.nonces.len() > MAX_NONCES {
-            let oldest = st.nonces.keys().next().cloned();
+        guard.nonces.insert(get("x-cloud-nonce").to_string(), now);
+        if guard.nonces.len() > MAX_NONCES {
+            let oldest = guard.nonces.keys().next().cloned();
             if let Some(k) = oldest {
-                st.nonces.remove(&k);
+                guard.nonces.remove(&k);
             }
         }
     }
-    Ok(!st.seen_ids.insert(update_id.clone()))
+    Ok(!guard.seen_ids.insert(update_id.clone()))
 }
 
-async fn write(headers: HeaderMap, body: Bytes) -> Result<Json<Value>, AppError> {
+pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
+    verify_for(headers, body, PATH, state())
+}
+
+async fn write_for(headers: HeaderMap, body: Bytes, path: &str, key: &str, st: &Mutex<State>) -> Result<Json<Value>, AppError> {
     // Valide TOUJOURS avant l'idempotence : un corps signé mais mal formé ne doit jamais
     // bénéficier du 200 « duplicate » d'un update_id déjà connu.
     let out = validate(&body).map_err(AppError::Validation)?;
-    let duplicate = verify(&headers, &body)?;
+    let duplicate = verify_for(&headers, &body, path, st)?;
     if duplicate {
-        tracing::info!("cloud/plan-update idempotent");
+        tracing::info!("{path} idempotent");
         return Ok(Json(json!({ "ok": true, "duplicate": true })));
     }
     let mut stored = json!({ "recu_le": Utc::now().to_rfc3339() });
@@ -196,28 +215,44 @@ async fn write(headers: HeaderMap, body: Bytes) -> Result<Json<Value>, AppError>
             obj.insert(k.clone(), v.clone());
         }
     }
-    s3cache::put_raw(KEY, stored.to_string().as_bytes())
+    s3cache::put_raw(key, stored.to_string().as_bytes())
         .await
         .map_err(|e| {
-            tracing::warn!("cloud/plan-update: écriture S3 échouée: {e}");
+            tracing::warn!("{path}: écriture S3 échouée: {e}");
             AppError::Storage
         })?;
     tracing::info!(
-        "cloud/plan-update ok update_id={} plan_id={}",
+        "{path} ok update_id={} plan_id={}",
         parsed.get("update_id").and_then(|v| v.as_str()).unwrap_or("?"),
         parsed.get("plan_id").and_then(|v| v.as_str()).unwrap_or("?")
     );
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn read(headers: HeaderMap) -> Result<Response, AppError> {
+async fn read_for(headers: HeaderMap, path: &str, key: &str) -> Result<Response, AppError> {
     runs::guard(&headers).await?;
-    let found = s3cache::get_raw(KEY).await.map_err(|e| {
-        tracing::warn!("cloud/plan-update: lecture S3 échouée: {e}");
+    let found = s3cache::get_raw(key).await.map_err(|e| {
+        tracing::warn!("{path}: lecture S3 échouée: {e}");
         AppError::Storage
     })?;
     let body = found.ok_or(AppError::NotFound)?;
     Ok(([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body).into_response())
+}
+
+async fn write(headers: HeaderMap, body: Bytes) -> Result<Json<Value>, AppError> {
+    write_for(headers, body, PATH, KEY, state()).await
+}
+
+async fn read(headers: HeaderMap) -> Result<Response, AppError> {
+    read_for(headers, PATH, KEY).await
+}
+
+async fn write_work(headers: HeaderMap, body: Bytes) -> Result<Json<Value>, AppError> {
+    write_for(headers, body, WORK_PATH, WORK_KEY, work_state()).await
+}
+
+async fn read_work(headers: HeaderMap) -> Result<Response, AppError> {
+    read_for(headers, WORK_PATH, WORK_KEY).await
 }
 
 pub fn route<S: Clone + Send + Sync + 'static>() -> MethodRouter<S> {
@@ -232,6 +267,25 @@ pub fn route<S: Clone + Send + Sync + 'static>() -> MethodRouter<S> {
                 if st.hits.len() >= ROUTE_RPM {
                     return Err(StatusCode::TOO_MANY_REQUESTS);
                 }
+                st.hits.push(now);
+            }
+            Ok(next.run(req).await)
+        }))
+}
+
+pub fn work_queue_route<S: Clone + Send + Sync + 'static>() -> MethodRouter<S> {
+    get(read_work)
+        .post(write_work)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+            if req.method() == axum::http::Method::POST {
+                let mut st = work_state().lock().unwrap();
+                let now = Instant::now();
+                st.hits.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                if st.hits.len() >= ROUTE_RPM {
+                    return Err(StatusCode::TOO_MANY_REQUESTS);
+                }
+                st.hits.push(now);
             }
             Ok(next.run(req).await)
         }))
@@ -362,5 +416,35 @@ mod tests {
         let app: Router = Router::new().route(PATH, route());
         let r = Request::builder().method("POST").uri(PATH).body(Body::from(vec![b' '; MAX_BODY + 1])).unwrap();
         assert_eq!(app.oneshot(r).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn file_de_travail_signature_liee_au_chemin_et_bearer_accepte() {
+        let sec = "0123456789abcdef0123456789abcdef";
+        std::env::set_var("CLOUD_PLAN_HMAC_SECRET", sec);
+        let body = payload_id("work-queue-20261230-test").to_string();
+        let ts = Utc::now().timestamp();
+        let nonce = "work-nonce-00000001";
+        let digest = hex::encode(Sha256::digest(body.as_bytes()));
+        let canonical = format!("POST\n{WORK_PATH}\n{ts}\n{nonce}\n{digest}");
+        let mut mac = HmacSha256::new_from_slice(sec.as_bytes()).unwrap();
+        mac.update(canonical.as_bytes());
+        let sig = hex::encode(mac.finalize().into_bytes());
+        let mut h = HeaderMap::new();
+        h.insert("x-cloud-timestamp", ts.to_string().parse().unwrap());
+        h.insert("x-cloud-nonce", nonce.parse().unwrap());
+        h.insert("x-cloud-signature", sig.parse().unwrap());
+        assert!(matches!(verify_for(&h, body.as_bytes(), WORK_PATH, work_state()), Ok(false)));
+        // la signature de /cloud/plan-update ne doit pas servir sur /cloud/plan-update/work-queue
+        assert!(matches!(
+            verify_for(&h, body.as_bytes(), PATH, state()),
+            Err(AppError::Unauthorized)
+        ));
+        // Bearer (secret réseau host/préfixe-scopé) accepté sur la file de travail
+        h.insert("authorization", format!("Bearer {sec}").parse().unwrap());
+        assert!(matches!(
+            verify_for(&h, body.as_bytes(), WORK_PATH, work_state()),
+            Ok(true)
+        ));
     }
 }
