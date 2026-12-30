@@ -134,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/aujourdhui",                routes::aujourdhui::route())
         // Mégaplan Claude Cloud : update HMAC dédié (POST serveur-à-serveur, GET JWT)
         .route("/cloud/plan-update",        routes::cloud_plan_update::route())
+        .route("/cloud/plan-update/work-queue", routes::cloud_plan_update::work_queue_route())
         // Contact
         .route("/comments/{post_id}",        get(routes::contact::list_comments))
         .route("/comments",                  post(routes::contact::create_comment))
