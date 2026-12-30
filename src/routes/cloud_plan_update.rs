@@ -67,6 +67,17 @@ fn work_state() -> &'static Mutex<State> {
     })
 }
 
+fn ownership_state() -> &'static Mutex<State> {
+    static S: OnceLock<Mutex<State>> = OnceLock::new();
+    S.get_or_init(|| {
+        Mutex::new(State {
+            nonces: HashMap::new(),
+            seen_ids: HashSet::new(),
+            hits: Vec::new(),
+        })
+    })
+}
+
 fn secret() -> Option<String> {
     std::env::var("CLOUD_PLAN_HMAC_SECRET")
         .ok()
@@ -173,6 +184,7 @@ fn verify_for(headers: &HeaderMap, body: &[u8], path: &str, st: &Mutex<State>) -
     let update_id = {
         let v: Value = serde_json::from_slice(body).map_err(|_| AppError::Validation("JSON invalide".into()))?;
         v.get("update_id")
+            .or_else(|| v.get("claim_id"))
             .and_then(|x| x.as_str())
             .ok_or(AppError::Validation("update_id manquant".into()))?
             .to_string()
@@ -202,7 +214,7 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
 /// Même secret dédié, mais signature liée à un autre chemin (ex. `/cloud/ownership`).
 /// Le HMAC couvre le chemin : une signature pour `/cloud/plan-update` ne vaut pas ici.
 pub fn verify_path(headers: &HeaderMap, body: &[u8], path: &str) -> Result<bool, AppError> {
-    verify_for(headers, body, path, state())
+    verify_for(headers, body, path, ownership_state())
 }
 
 async fn write_for(headers: HeaderMap, body: Bytes, path: &str, key: &str, st: &Mutex<State>) -> Result<Json<Value>, AppError> {
