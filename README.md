@@ -364,3 +364,10 @@ L'endpoint `/stats` retourne des agrégations complètes :
 ## Licence
 
 MIT
+
+## Suivi du mégaplan Claude Cloud (extension Djust, 30/12/2026)
+
+- `GET /cloud/plan-update` et `GET /cloud/plan-update/work-queue` : garde `runs::guard` (JWT Logto ou `x-runs-token` ; **sans jeton → `404 {"error":"Not found"}`**, ce n'est pas l'absence de jalon).
+- `POST /cloud/plan-update` et `POST /cloud/plan-update/work-queue` : secret dédié `CLOUD_PLAN_HMAC_SECRET` (jamais `RUNS_WRITE_TOKEN` ni `BOARD_INGEST_TOKEN`), soit signature `HMAC-SHA256(secret, "POST\n<path>\n" + ts + "\n" + nonce + "\n" + sha256(body))` (fenêtre ±300 s, nonce anti-rejeu), soit `Authorization: Bearer <secret injecté côté proxy « Secrets réseau »>`. Schéma fermé de **8 champs** (`update_id`, `plan_id`, `phase`, `etat`, `avance_pct`, `headline`, `preuve`, `prochaine_action`), ≤ 16 Ko, validation **avant** idempotence par `update_id`. Client local : `~/chet-bots/scripts/cloud-plan-hmac-post.py` (jamais exécuté depuis la VM).
+- État vérifié le 30/12 : jalon **`terminé 100 %`** (`update-20261230-plan-100-onglet-cloud`, « Parité complète… », 271 tests Rust / 263 tests front / tag 115 `/health 200`), file **`work-queue-202612301304`** (`FEEDBACK !2174 !2154`, 9 `REVIEW` avec SHA). Note de revue post-100 % §11 dans `~/chet-bots/mega-plan-claude-cloud-djust.html`.
+
