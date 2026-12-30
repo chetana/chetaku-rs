@@ -833,12 +833,21 @@ fn bucket(s: &str) -> &str {
     }
 }
 
-/// 5 derniers jours ouvrés, aujourd'hui inclus s'il l'est, du plus ancien au plus récent (fériés non exclus, comme l'artifact).
+/// Jours fériés sautés par la fenêtre ; MÊME liste que board.holiday (board-db/0001_board.sql), un test le vérifie. À compléter chaque année, comme la table.
+const FERIES: [&str; 12] = [
+    "2026-12-25", "2027-01-01", "2027-03-29", "2027-05-01", "2027-05-08", "2027-05-06", "2027-05-17", "2027-07-14", "2027-08-15", "2027-11-01", "2027-11-11", "2027-12-25",
+];
+
+fn ouvre(d: NaiveDate) -> bool {
+    !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) && !FERIES.iter().any(|f| f.parse::<NaiveDate>().map(|x| x == d).unwrap_or(false))
+}
+
+/// 5 derniers jours ouvrés, aujourd'hui inclus s'il l'est, du plus ancien au plus récent ; week-ends ET jours fériés sautés (comme retour_debut côté SQL et bdays de l'artifact, pour que la semaine affichée et la fenêtre de l'alerte coïncident).
 pub fn week_days(today: NaiveDate) -> Vec<NaiveDate> {
     let mut v = Vec::with_capacity(5);
     let mut d = today;
     while v.len() < 5 {
-        if !matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
+        if ouvre(d) {
             v.push(d);
         }
         d = d.pred_opt().unwrap_or(d);
@@ -858,6 +867,18 @@ pub struct WeekEvent {
     pub at: DateTime<Utc>,
     pub from_status: String,
     pub to_status: String,
+    pub author: Option<String>,
+}
+
+// Retour de fond (même règle que la vue SQL board.alertes_retours, 0011_alerte_retours.sql, source de vérité) : transition vers
+// « Retour recette » faite par Matthieu (accountId, relu dans le changelog Jira le 14/12/2026) depuis « Livré (Dev) », « To Do » ou un statut terminé (« Done », « Terminé », « Terminé(e) » : noms Jira bruts ; décision du 14/12).
+// Ici la règle sert seulement à poser la pastille « retour » sur la transition ; le dédoublonnage et le seuil sont ceux de la vue.
+const RETOUR_AUTEUR: &str = "622f32ff6a682400696f866a";
+const RETOUR_DEPARTS: [&str; 5] = ["Livré (Dev)", "To Do", "Done", "Terminé", "Terminé(e)"];
+const RETOUR_ARRIVEE: &str = "Retour recette";
+
+fn retour_de_fond(e: &WeekEvent) -> bool {
+    e.author.as_deref() == Some(RETOUR_AUTEUR) && e.to_status == RETOUR_ARRIVEE && RETOUR_DEPARTS.contains(&e.from_status.as_str())
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -911,7 +932,7 @@ pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], d
         if !SHOWN.contains(&to) {
             continue;
         }
-        let back = (from == "Retour recette" && to == "En cours") || (from == "Livré (Dev)" && to == "Retour recette");
+        let back = retour_de_fond(e);
         put((e.epic_key.clone(), Some(e.ticket_key.clone())), c, "transitions", json!({ "at": e.at, "from": from, "to": to, "back": back }));
     }
 
@@ -971,7 +992,7 @@ pub fn assemble_week(days: &[NaiveDate], events: &[WeekEvent], mrs: &[WeekMr], d
     })
 }
 
-const SQL_WEEK_EVENTS: &str = "SELECT e.ticket_key, t.epic_key, e.at, e.from_status, e.to_status
+const SQL_WEEK_EVENTS: &str = "SELECT e.ticket_key, t.epic_key, e.at, e.from_status, e.to_status, e.author_account_id AS author
     FROM board.ticket_status_event e LEFT JOIN board.ticket t USING (ticket_key) WHERE e.at >= $1 ORDER BY e.at";
 // MR touchées par la fenêtre, avec tout leur historique (la comparaison de versions a besoin de la ligne précédente).
 const SQL_WEEK_MRS: &str = "SELECT m.id, m.mr_iid, m.observed_at, m.state, m.versions, m.ticket_key, t.epic_key, m.merged_at
@@ -2429,8 +2450,8 @@ mod tests {
     fn semaine_expose_le_titre_du_ticket_ou_null() {
         let days = week_days(d("2026-12-14"));
         let ev = vec![
-            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Livré (Dev)".into() },
-            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Livré (Dev)".into() },
+            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Livré (Dev)".into(), author: None },
+            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Livré (Dev)".into(), author: None },
         ];
         let mut tt = Map::new();
         tt.insert("DAI-1350".into(), json!("Afficher le titre"));
@@ -3080,9 +3101,9 @@ mod tests {
         let days = week_days(d("2026-12-14"));
         let ev = vec![
             // 23:30 UTC le 10 = 00:30 le 11 à Paris
-            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-10T23:30:00Z"), from_status: "In Progress".into(), to_status: "Livré (Dev)".into() },
+            WeekEvent { ticket_key: "DAI-1350".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-10T23:30:00Z"), from_status: "In Progress".into(), to_status: "Livré (Dev)".into(), author: None },
             // statut non affiché (À faire) : ignoré
-            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-09T09:00:00Z"), from_status: "Backlog".into(), to_status: "To Do".into() },
+            WeekEvent { ticket_key: "DAI-1351".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-09T09:00:00Z"), from_status: "Backlog".into(), to_status: "To Do".into(), author: None },
         ];
         let v = assemble_week(&days, &ev, &[], &[], &Map::new(), &Map::new());
         let line = &v["rows"][0]["lines"][0];
@@ -3095,12 +3116,27 @@ mod tests {
     }
 
     #[test]
-    fn aller_retour_marque_sur_la_transition() {
+    fn pastille_retour_seulement_pour_un_retour_de_fond() {
         let days = week_days(d("2026-12-14"));
-        let ev = vec![WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "Retour recette".into(), to_status: "In Progress".into() }];
-        let v = assemble_week(&days, &ev, &[], &[], &Map::new(), &Map::new());
-        assert_eq!(v["rows"][0]["epic_key"], Value::Null);
-        assert_eq!(v["rows"][0]["lines"][0]["cells"][3]["transitions"][0]["back"], true);
+        let ev = |from: &str, to: &str, author: Option<&str>| WeekEvent {
+            ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: from.into(), to_status: to.into(), author: author.map(String::from),
+        };
+        let back = |e: WeekEvent| assemble_week(&days, &[e], &[], &[], &Map::new(), &Map::new())["rows"][0]["lines"][0]["cells"][3]["transitions"][0]["back"].clone();
+        assert_eq!(RETOUR_AUTEUR, "622f32ff6a682400696f866a", "accountId de Matthieu : identique à 0011_alerte_retours.sql et build-semaine.py");
+        assert_eq!(RETOUR_DEPARTS, ["Livré (Dev)", "To Do", "Done", "Terminé", "Terminé(e)"], "mêmes départs que board.retour_departs()");
+        assert_eq!(back(ev("Livré (Dev)", "Retour recette", Some(RETOUR_AUTEUR))), true);
+        assert_eq!(back(ev("To Do", "Retour recette", Some(RETOUR_AUTEUR))), true);
+        assert_eq!(back(ev("Done", "Retour recette", Some(RETOUR_AUTEUR))), true, "retour depuis Terminé : compte (décision du 14/12)");
+        assert_eq!(back(ev("Terminé", "Retour recette", Some(RETOUR_AUTEUR))), true, "départ « Terminé » (nom brut Jira)");
+        assert_eq!(back(ev("Terminé(e)", "Retour recette", Some(RETOUR_AUTEUR))), true, "départ « Terminé(e) » (nom brut Jira)");
+        assert_eq!(back(ev("Terminé(e)", "Retour recette", Some("615d6168a707100069a57c89"))), false, "Terminé(e) → Retour recette d'un autre auteur");
+        assert_eq!(back(ev("Done", "Retour recette", Some("615d6168a707100069a57c89"))), false, "Done → Retour recette d'un autre auteur");
+        assert_eq!(back(ev("Done", "Livré (Dev)", Some(RETOUR_AUTEUR))), false, "Done → Livré (Dev) n'est pas un retour");
+        assert_eq!(back(ev("Livré (Dev)", "Retour recette", Some("615d6168a707100069a57c89"))), false, "recette de Chetana : pas un retour de fond");
+        assert_eq!(back(ev("Livré (Dev)", "Retour recette", None)), false, "auteur non relu");
+        assert_eq!(back(ev("In Progress", "Retour recette", Some(RETOUR_AUTEUR))), false, "départ non retenu");
+        assert_eq!(back(ev("Retour recette", "In Progress", Some(RETOUR_AUTEUR))), false, "Retour recette → En cours n'est plus un retour");
+        assert_eq!(back(ev("Livré (Dev)", "Done", Some(RETOUR_AUTEUR))), false, "arrivée autre que Retour recette (Matthieu clôt un ticket)");
     }
 
     #[test]
@@ -3144,9 +3180,9 @@ mod tests {
     fn titre_epic_repris_et_lignes_triees_epics_nommes_puis_hors_epic() {
         let days = week_days(d("2026-12-14"));
         let ev = vec![
-            WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
-            WeekEvent { ticket_key: "DAI-2".into(), epic_key: Some("DAI-1460".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
-            WeekEvent { ticket_key: "DAI-1".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into() },
+            WeekEvent { ticket_key: "DAI-9".into(), epic_key: None, at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into(), author: None },
+            WeekEvent { ticket_key: "DAI-2".into(), epic_key: Some("DAI-1460".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into(), author: None },
+            WeekEvent { ticket_key: "DAI-1".into(), epic_key: Some("DAI-1346".into()), at: at("2026-12-11T10:00:00Z"), from_status: "En cours".into(), to_status: "Terminé".into(), author: None },
         ];
         let mut titles = Map::new();
         titles.insert("DAI-1346".into(), json!("Fichiers"));
@@ -3367,5 +3403,62 @@ mod tests {
         assert!(matches!(sql_session_detail_impl(&state, &Uuid::new_v4().to_string()).await, Err(AppError::NotFound)));
         assert!(matches!(sql_session_detail_impl(&state, "pas-un-uuid").await, Err(AppError::NotFound)));
         sqlx::query("DELETE FROM board.sql_session WHERE host = $1").bind(&marker).execute(&pool).await.ok();
+    }
+
+    #[test]
+    fn fenetre_saute_les_jours_feries() {
+        // lundi 28/12/2026 : le vendredi 25/12 (Noël) est sauté
+        assert_eq!(week_days(d("2026-12-28")), vec![d("2026-12-21"), d("2026-12-22"), d("2026-12-23"), d("2026-12-24"), d("2026-12-28")]);
+        // mardi 05/01/2027 : le vendredi 01/01 est sauté
+        assert_eq!(week_days(d("2027-01-05")), vec![d("2026-12-29"), d("2026-12-30"), d("2026-12-31"), d("2027-01-04"), d("2027-01-05")]);
+    }
+
+    #[test]
+    fn liste_des_feries_identique_a_la_table_sql() {
+        let sql = include_str!("../../board-db/0001_board.sql");
+        let bloc = &sql[sql.find("INSERT INTO board.holiday").unwrap()..];
+        let bloc = &bloc[..bloc.find(';').unwrap()];
+        let mut sql_days: Vec<&str> = bloc.split('\'').filter(|t| t.len() == 10 && t.as_bytes()[4] == b'-').collect();
+        sql_days.sort();
+        let mut rust_days: Vec<&str> = FERIES.to_vec();
+        rust_days.sort();
+        assert_eq!(rust_days, sql_days);
+    }
+
+    #[tokio::test]
+    async fn cors_accepte_deux_origines_et_refuse_les_autres() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        async fn origine_renvoyee(origin: &str) -> Option<String> {
+            let app = router_with(BoardState { pool: None, ingest_token: None }).with_state(PgPool::connect_lazy("postgres://x@127.0.0.1:1/x").unwrap());
+            let req = Request::builder().uri("/board/epics").header("origin", origin).body(Body::empty()).unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            resp.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap().to_string())
+        }
+        assert_eq!(origine_renvoyee("https://job-dashboard.chetana.fr").await.as_deref(), Some("https://job-dashboard.chetana.fr"));
+        assert_eq!(origine_renvoyee("http://localhost:5173").await.as_deref(), Some("http://localhost:5173"));
+        assert_eq!(origine_renvoyee("https://evil.example").await, None);
+        assert_eq!(origine_renvoyee("http://localhost:5174").await, None);
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_annonce_get_seul_et_les_deux_en_tetes_autorises() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let app = router_with(BoardState { pool: None, ingest_token: None }).with_state(PgPool::connect_lazy("postgres://x@127.0.0.1:1/x").unwrap());
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/board/epics")
+            .header("origin", "https://job-dashboard.chetana.fr")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "authorization,content-type")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let h = |n: &str| resp.headers().get(n).map(|v| v.to_str().unwrap().to_ascii_lowercase());
+        assert_eq!(h("access-control-allow-methods").as_deref(), Some("get"), "seule la lecture est autorisée depuis le navigateur");
+        let mut en_tetes: Vec<String> = h("access-control-allow-headers").unwrap().split(',').map(|x| x.trim().to_string()).collect();
+        en_tetes.sort();
+        assert_eq!(en_tetes, vec!["authorization", "content-type"]);
     }
 }
