@@ -55,7 +55,13 @@ fn safe_id(s: &str) -> bool {
 
 fn ref_key_ok(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.first() == Some(&b'!') {
+    if bytes.first() == Some(&b'#') {
+        // Issues GitLab (#251) : même verrou que les MR (!iid) et tickets (DAI-xxxx).
+        bytes.len() >= 3
+            && bytes.len() <= 7
+            && bytes[1..].iter().all(|b| b.is_ascii_digit())
+            && bytes[1] != b'0'
+    } else if bytes.first() == Some(&b'!') {
         bytes.len() >= 3
             && bytes.len() <= 6
             && bytes[1..].iter().all(|b| b.is_ascii_digit())
@@ -117,7 +123,7 @@ pub fn validate(body: &[u8]) -> Result<Vec<u8>, String> {
         return Err("action invalide (claim|release|heartbeat)".into());
     }
     if !ref_key_ok(&c.ref_key) {
-        return Err("ref_key invalide : DAI-xxxx ou !iid attendu".into());
+        return Err("ref_key invalide : DAI-xxxx, !iid ou #issue attendu".into());
     }
     if !owner_ok(&c.owner) {
         return Err("owner invalide".into());
@@ -326,12 +332,12 @@ mod tests {
 
     #[test]
     fn ref_key_strict_et_ttl_borne() {
-        for bad in ["DAI-", "DAI-01", "DAI-1103;DROP", "!0", "!abc", "yin_c"] {
+        for bad in ["DAI-", "DAI-01", "DAI-1103;DROP", "!0", "!abc", "#0", "#abc", "yin_c"] {
             let mut v = claim();
             v["ref_key"] = json!(bad);
             assert!(validate(&bytes(&v)).is_err(), "ref_key {bad}");
         }
-        for ok in ["DAI-1103", "!2168"] {
+        for ok in ["DAI-1103", "!2168", "#251"] {
             let mut v = claim();
             v["ref_key"] = json!(ok);
             assert!(validate(&bytes(&v)).is_ok(), "ref_key {ok}");
