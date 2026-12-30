@@ -199,6 +199,12 @@ pub fn verify(headers: &HeaderMap, body: &[u8]) -> Result<bool, AppError> {
     verify_for(headers, body, PATH, state())
 }
 
+/// Même secret dédié, mais signature liée à un autre chemin (ex. `/cloud/ownership`).
+/// Le HMAC couvre le chemin : une signature pour `/cloud/plan-update` ne vaut pas ici.
+pub fn verify_path(headers: &HeaderMap, body: &[u8], path: &str) -> Result<bool, AppError> {
+    verify_for(headers, body, path, state())
+}
+
 async fn write_for(headers: HeaderMap, body: Bytes, path: &str, key: &str, st: &Mutex<State>) -> Result<Json<Value>, AppError> {
     // Valide TOUJOURS avant l'idempotence : un corps signé mais mal formé ne doit jamais
     // bénéficier du 200 « duplicate » d'un update_id déjà connu.

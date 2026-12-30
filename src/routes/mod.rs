@@ -25,3 +25,4 @@ pub mod lys_history;
 pub mod board;
 pub mod aujourdhui;
 pub mod cloud_plan_update;
+pub mod cloud_ownership;

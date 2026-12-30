@@ -95,6 +95,12 @@ pub struct BoardState {
     ingest_token: Option<String>,
 }
 
+impl BoardState {
+    pub fn pool(&self) -> Option<&PgPool> {
+        self.pool.as_ref()
+    }
+}
+
 fn cache() -> &'static Mutex<Option<(Instant, Value)>> {
     static C: std::sync::OnceLock<Mutex<Option<(Instant, Value)>>> = std::sync::OnceLock::new();
     C.get_or_init(|| Mutex::new(None))
@@ -131,6 +137,7 @@ fn router_with(state: BoardState) -> Router<PgPool> {
         .route("/board/sql-sessions/{session_id}", get(sql_session_detail))
         .route("/board/ingest", post(ingest).layer(DefaultBodyLimit::max(MAX_BODY)))
         .layer(cors)
+        .merge(crate::routes::cloud_ownership::routes())
         .with_state(state)
 }
 
